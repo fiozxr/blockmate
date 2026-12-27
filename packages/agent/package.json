@@ -1,0 +1,34 @@
+{
+  "name": "@blockmate/agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "rm -rf dist tsconfig.tsbuildinfo"
+  },
+  "dependencies": {
+    "@blockmate/shared-types": "workspace:*",
+    "@blockmate/logging": "workspace:*",
+    "@blockmate/core": "workspace:*",
+    "@blockmate/minecraft": "workspace:*",
+    "@blockmate/perception": "workspace:*",
+    "@blockmate/memory": "workspace:*",
+    "@blockmate/navigation": "workspace:*",
+    "@blockmate/skills": "workspace:*",
+    "@blockmate/planner": "workspace:*",
+    "@blockmate/conversation": "workspace:*",
+    "@blockmate/ai-core": "workspace:*",
+    "@blockmate/ai-providers": "workspace:*",
+    "@blockmate/storage": "workspace:*",
+    "zod": "^3.24.1"
+  }
+}

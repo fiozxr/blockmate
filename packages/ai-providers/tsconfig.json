@@ -1,0 +1,28 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "./src",
+    "outDir": "./dist",
+    "composite": true
+  },
+  "include": [
+    "src/**/*"
+  ],
+  "references": [
+    {
+      "path": "../shared-types"
+    },
+    {
+      "path": "../logging"
+    },
+    {
+      "path": "../core"
+    },
+    {
+      "path": "../ai-core"
+    },
+    {
+      "path": "../storage"
+    }
+  ]
+}

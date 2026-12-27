@@ -1,0 +1,28 @@
+{
+  "name": "@blockmate/planner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "rm -rf dist tsconfig.tsbuildinfo"
+  },
+  "dependencies": {
+    "zod": "^3.24.1",
+    "@blockmate/shared-types": "workspace:*",
+    "@blockmate/logging": "workspace:*",
+    "@blockmate/storage": "workspace:*",
+    "@blockmate/skills": "workspace:*",
+    "@blockmate/perception": "workspace:*",
+    "@blockmate/memory": "workspace:*",
+    "@blockmate/ai-core": "workspace:*"
+  }
+}

@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BLOCKMATE — Autonomous AI Companion for Minecraft Bedrock</title>
+    <meta
+      name="description"
+      content="Free, open-source autonomous AI companion for Minecraft Bedrock Edition. Separate Xbox identity, RakNet & NetherNet discovery, local Ollama AI, and persistent memory."
+    />
+    <meta property="og:title" content="BLOCKMATE — Minecraft Bedrock AI Companion" />
+    <meta
+      property="og:description"
+      content="Minimal, local-first autonomous AI player for Minecraft Bedrock Edition."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://fiozxr.github.io/blockmate/" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23059669'/%3E%3Cpath d='M18 22l14-8 14 8v20l-14 8-14-8V22z' fill='none' stroke='white' stroke-width='4' stroke-linejoin='round'/%3E%3Cpath d='M18 22l14 8 14-8M32 30v20' fill='none' stroke='white' stroke-width='4' stroke-linejoin='round'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
+    <canvas id="voxel-canvas" aria-hidden="true"></canvas>
+    <div class="grid-overlay" aria-hidden="true"></div>
+
+    <header class="nav" id="navbar">
+      <div class="container nav-inner">
+        <a class="brand" href="#top">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
+              <path d="m3.3 7 8.7 5 8.7-5M12 22V12" />
+            </svg>
+          </span>
+          <span>BLOCKMATE</span>
+        </a>
+        <nav class="nav-links">
+          <a href="#features">Features</a>
+          <a href="#install">Install</a>
+          <a href="#architecture">System</a>
+          <a href="#status">Status</a>
+          <a href="#contact">Connect</a>
+          <a class="nav-gh" href="https://github.com/fiozxr/blockmate" target="_blank" rel="noreferrer">
+            GitHub ↗
+          </a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="top">
+      <!-- HERO -->
+      <section class="hero">
+        <div class="hero-orb orb-1" aria-hidden="true"></div>
+        <div class="hero-orb orb-2" aria-hidden="true"></div>
+
+        <div class="container hero-grid">
+          <div class="hero-copy">
+            <div class="pill reveal">
+              <span class="pulse-dot"></span>
+              <span>MIT Open Source · v0.1.0 · Local-First AI</span>
+            </div>
+
+            <h1 class="kinetic-title">
+              <span class="line"><span>An autonomous</span></span>
+              <span class="line"><span>AI teammate for</span></span>
+              <span class="line"><span class="grad-text">Minecraft Bedrock.</span></span>
+            </h1>
+
+            <p class="lead reveal" style="--delay: 0.25s">
+              Joins your existing multiplayer world with its own Xbox account. Talks naturally, remembers locations, and runs locally via Ollama — no server migration, no subscriptions.
+            </p>
+
+            <div class="hero-actions reveal" style="--delay: 0.35s">
+              <a class="btn btn-primary magnetic" href="#install">
+                <span>Start Building</span>
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M4 10h12m0 0-4-4m4 4-4 4" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </a>
+              <a class="btn btn-secondary magnetic" href="https://github.com/fiozxr/blockmate" target="_blank" rel="noreferrer">
+                github.com/fiozxr/blockmate
+              </a>
+              <a class="btn btn-live" id="live-dashboard-link" href="http://127.0.0.1:4780" target="_blank" rel="noreferrer" hidden>
+                <span class="pulse-dot"></span>
+                Open Dashboard
+              </a>
+            </div>
+
+            <div class="local-status reveal" style="--delay: 0.45s">
+              <span class="status-dot offline" id="status-dot"></span>
+              <span id="status-text">Probing local backend at 127.0.0.1:4780…</span>
+            </div>
+          </div>
+
+          <div class="terminal-wrap reveal" style="--delay: 0.22s">
+            <div class="terminal-card spotlight">
+              <div class="terminal-bar">
+                <span class="t-dot"></span>
+                <span class="t-dot"></span>
+                <span class="t-dot"></span>
+                <span class="terminal-title">blockmate — quick start</span>
+                <span class="live-chip">LIVE</span>
+              </div>
+              <pre class="terminal-body"><code id="typed-terminal"></code><span class="cursor" aria-hidden="true"></span></pre>
+              <button
+                class="copy-all-btn"
+                data-copy="git clone https://github.com/fiozxr/blockmate.git && cd blockmate && cp .env.example .env && pnpm install && pnpm build && pnpm start"
+              >
+                Copy full install command
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- MARQUEE -->
+      <div class="marquee" aria-hidden="true">
+        <div class="marquee-track">
+          <span>RakNet UDP 19132</span><i>◆</i>
+          <span>NetherNet WebRTC 7551</span><i>◆</i>
+          <span>Ollama Local Inference</span><i>◆</i>
+          <span>OpenAI-Compatible APIs</span><i>◆</i>
+          <span>AES-256-GCM Vault</span><i>◆</i>
+          <span>Native node:sqlite</span><i>◆</i>
+          <span>3D A* Pathfinder</span><i>◆</i>
+          <span>Strict Zod Skills</span><i>◆</i>
+          <span>Localhost Dashboard</span><i>◆</i>
+          <span>MIT License</span><i>◆</i>
+          <span>RakNet UDP 19132</span><i>◆</i>
+          <span>NetherNet WebRTC 7551</span><i>◆</i>
+          <span>Ollama Local Inference</span><i>◆</i>
+          <span>OpenAI-Compatible APIs</span><i>◆</i>
+          <span>AES-256-GCM Vault</span><i>◆</i>
+          <span>Native node:sqlite</span><i>◆</i>
+          <span>3D A* Pathfinder</span><i>◆</i>
+          <span>Strict Zod Skills</span><i>◆</i>
+          <span>Localhost Dashboard</span><i>◆</i>
+          <span>MIT License</span><i>◆</i>
+        </div>
+      </div>
+
+      <!-- FEATURES -->
+      <section class="section" id="features">
+        <div class="container">
+          <div class="section-head reveal">
+            <span class="eyebrow">01 / Capabilities</span>
+            <h2>Minimal footprint. Real protocol depth.</h2>
+            <p>A 19-package TypeScript monorepo cleanly isolating Bedrock networking, AI providers, deterministic execution, persistent memory, and UI.</p>
+          </div>
+
+          <div class="bento">
+            <article class="card spotlight reveal" style="--delay: 0.05s">
+              <div class="card-index">01</div>
+              <h3>Separate Xbox Identity</h3>
+              <p>Official Microsoft device-code flow via <code>prismarine-auth</code>. Never asks for passwords, never logs tokens, and encrypts credentials with AES-256-GCM.</p>
+            </article>
+
+            <article class="card spotlight reveal" style="--delay: 0.1s">
+              <div class="card-index">02</div>
+              <h3>Dual-Transport Discovery</h3>
+              <p>Real RakNet UDP <code>19132</code> broadcast pings across active IPv4 interfaces plus NetherNet UDP <code>7551</code> probes and manual IP/port fallback.</p>
+            </article>
+
+            <article class="card spotlight reveal" style="--delay: 0.15s">
+              <div class="card-index">03</div>
+              <h3>Provider-Independent AI</h3>
+              <p>Free local inference via <strong>Ollama</strong> or any <strong>OpenAI-compatible</strong> endpoint. Bounded concurrency, backoff, and graceful offline fallback.</p>
+            </article>
+
+            <article class="card spotlight reveal" style="--delay: 0.2s">
+              <div class="card-index">04</div>
+              <h3>Zero-Blocker Game Loop</h3>
+              <p>LLMs never drive movement ticks. Fast deterministic routing handles <code>stop</code>, <code>stay</code>, <code>follow me</code>, <code>status</code>, and saved places instantly.</p>
+            </article>
+
+            <article class="card spotlight reveal" style="--delay: 0.25s">
+              <div class="card-index">05</div>
+              <h3>Persistent SQLite Memory</h3>
+              <p>Built on Node.js native <code>node:sqlite</code> — no Docker or native compilation. Remembers preferences, coordinates, projects, and events.</p>
+            </article>
+
+            <article class="card spotlight reveal" style="--delay: 0.3s">
+              <div class="card-index">06</div>
+              <h3>Localhost Security</h3>
+              <p>Bound strictly to <code>127.0.0.1</code> with WebSocket origin validation, automatic log secret redaction, and zero arbitrary shell execution.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- INSTALL -->
+      <section class="section" id="install">
+        <div class="container">
+          <div class="section-head reveal">
+            <span class="eyebrow">02 / Quick Start</span>
+            <h2>From clone to live companion in minutes.</h2>
+            <p>Primary target: Linux. Also runs cleanly on macOS and Windows with Node.js &ge; 22.5.</p>
+          </div>
+
+          <div class="tabs-wrap reveal">
+            <div class="tabs" role="tablist">
+              <div class="tab-indicator" id="tab-indicator" aria-hidden="true"></div>
+              <button class="tab active" data-tab="prereq">Prerequisites</button>
+              <button class="tab" data-tab="run">Build &amp; Run</button>
+              <button class="tab" data-tab="ai">AI Setup</button>
+              <button class="tab" data-tab="auth">Xbox &amp; World</button>
+            </div>
+          </div>
+
+          <div class="tab-stage">
+            <div class="tab-panel active" id="tab-prereq">
+              <div class="steps-grid">
+                <div class="step spotlight">
+                  <span class="step-num">STEP 01</span>
+                  <h4>Node.js LTS (&ge; 22.5)</h4>
+                  <p>Provides built-in <code>node:sqlite</code> and ESM runtime. Tested on v26.15.0.</p>
+                  <div class="cmd-row">
+                    <code>node -v</code>
+                    <button class="copy-btn" data-copy="node -v">Copy</button>
+                  </div>
+                </div>
+                <div class="step spotlight">
+                  <span class="step-num">STEP 02</span>
+                  <h4>pnpm (&ge; 9.0)</h4>
+                  <p>Workspace manager for all packages, backend, and dashboard.</p>
+                  <div class="cmd-row">
+                    <code>npm install -g pnpm</code>
+                    <button class="copy-btn" data-copy="npm install -g pnpm">Copy</button>
+                  </div>
+                </div>
+                <div class="step spotlight">
+                  <span class="step-num">STEP 03</span>
+                  <h4>Linux Build Tools</h4>
+                  <p>Needed for compiling <code>raknet-native</code> from source.</p>
+                  <div class="cmd-row">
+                    <code>sudo apt install build-essential cmake python3</code>
+                    <button class="copy-btn" data-copy="sudo apt install build-essential cmake python3">Copy</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="tab-panel" id="tab-run">
+              <div class="steps-grid">
+                <div class="step spotlight">
+                  <span class="step-num">STEP 01</span>
+                  <h4>Clone &amp; Install</h4>
+                  <p>Configure <code>.env</code> and install workspace dependencies.</p>
+                  <div class="cmd-row">
+                    <code>git clone https://github.com/fiozxr/blockmate.git && cd blockmate && cp .env.example .env && pnpm install</code>
+                    <button class="copy-btn" data-copy="git clone https://github.com/fiozxr/blockmate.git && cd blockmate && cp .env.example .env && pnpm install">Copy</button>
+                  </div>
+                </div>
+                <div class="step spotlight">
+                  <span class="step-num">STEP 02</span>
+                  <h4>Build &amp; Launch</h4>
+                  <p>Serves dashboard &amp; API on <code>http://127.0.0.1:4780</code>.</p>
+                  <div class="cmd-row">
+                    <code>pnpm build && pnpm start</code>
+                    <button class="copy-btn" data-copy="pnpm build && pnpm start">Copy</button>
+                  </div>
+                </div>
+                <div class="step spotlight">
+                  <span class="step-num">STEP 03</span>
+                  <h4>Verify Suite</h4>
+                  <p>Runs strict typecheck, UDP discovery, mock AI, and WS tests.</p>
+                  <div class="cmd-row">
+                    <code>pnpm typecheck && pnpm test</code>
+                    <button class="copy-btn" data-copy="pnpm typecheck && pnpm test">Copy</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="tab-panel" id="tab-ai">
+              <div class="steps-grid">
+                <div class="step spotlight">
+                  <span class="step-num">OPTION A</span>
+                  <h4>Ollama (Free &amp; Local)</h4>
+                  <p>Pull any local model for offline zero-cost reasoning.</p>
+                  <div class="cmd-row">
+                    <code>ollama pull qwen2.5:7b</code>
+                    <button class="copy-btn" data-copy="ollama pull qwen2.5:7b">Copy</button>
+                  </div>
+                </div>
+                <div class="step spotlight">
+                  <span class="step-num">OPTION B</span>
+                  <h4>OpenAI-Compatible</h4>
+                  <p>Configure OpenAI, OpenRouter, vLLM, LM Studio, or llama.cpp inside <strong>AI Providers</strong>.</p>
+                </div>
+                <div class="step spotlight">
+                  <span class="step-num">DEV MODE</span>
+                  <h4>Hot Reload</h4>
+                  <p>Run backend and Vite dashboard side-by-side.</p>
+                  <div class="cmd-row">
+                    <code>pnpm dev</code>
+                    <button class="copy-btn" data-copy="pnpm dev">Copy</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="tab-panel" id="tab-auth">
+              <div class="steps-grid">
+                <div class="step spotlight">
+                  <span class="step-num">STEP 01</span>
+                  <h4>Dedicated Bot Account</h4>
+                  <p>Create a separate Microsoft/Xbox account with a Gamertag and multiplayer privacy enabled.</p>
+                </div>
+                <div class="step spotlight">
+                  <span class="step-num">STEP 02</span>
+                  <h4>Device Code Auth</h4>
+                  <p>Click <strong>Sign in with Microsoft</strong>, visit <code>microsoft.com/link</code>, and enter the code.</p>
+                </div>
+                <div class="step spotlight">
+                  <span class="step-num">STEP 03</span>
+                  <h4>Select World &amp; Join</h4>
+                  <p>Pick your discovered LAN world (or enter IP &amp; port manually) and click <strong>Connect</strong>.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ARCHITECTURE -->
+      <section class="section" id="architecture">
+        <div class="container">
+          <div class="section-head reveal">
+            <span class="eyebrow">03 / Architecture</span>
+            <h2>Signal flow, decoupled by design.</h2>
+            <p>Swap AI providers or Bedrock transports without rewriting the planner, memory, or dashboard.</p>
+          </div>
+
+          <div class="pipeline reveal">
+            <div class="pipe-beam" aria-hidden="true"></div>
+            <div class="pipe-node">
+              <span class="pipe-dot"></span>
+              <strong>Natural Language</strong>
+              <small>Dashboard &amp; In-Game</small>
+            </div>
+            <div class="pipe-node">
+              <span class="pipe-dot"></span>
+              <strong>Conversation</strong>
+              <small>Fast Intent + Context</small>
+            </div>
+            <div class="pipe-node">
+              <span class="pipe-dot"></span>
+              <strong>AI Providers</strong>
+              <small>Ollama / OpenAI</small>
+            </div>
+            <div class="pipe-node">
+              <span class="pipe-dot"></span>
+              <strong>Planner &amp; Skills</strong>
+              <small>Priority + Zod</small>
+            </div>
+            <div class="pipe-node accent">
+              <span class="pipe-dot"></span>
+              <strong>Bedrock World</strong>
+              <small>RakNet &amp; NetherNet</small>
+            </div>
+          </div>
+
+          <div class="docs-grid reveal" style="--delay: 0.12s">
+            <a class="doc-link spotlight" href="https://github.com/fiozxr/blockmate/blob/main/docs/architecture.md" target="_blank" rel="noreferrer">Architecture <span>↗</span></a>
+            <a class="doc-link spotlight" href="https://github.com/fiozxr/blockmate/blob/main/docs/feasibility.md" target="_blank" rel="noreferrer">Feasibility Report <span>↗</span></a>
+            <a class="doc-link spotlight" href="https://github.com/fiozxr/blockmate/blob/main/docs/authentication.md" target="_blank" rel="noreferrer">Xbox Auth <span>↗</span></a>
+            <a class="doc-link spotlight" href="https://github.com/fiozxr/blockmate/blob/main/docs/networking.md" target="_blank" rel="noreferrer">Networking &amp; LAN <span>↗</span></a>
+            <a class="doc-link spotlight" href="https://github.com/fiozxr/blockmate/blob/main/docs/ai-providers.md" target="_blank" rel="noreferrer">AI Providers <span>↗</span></a>
+            <a class="doc-link spotlight" href="https://github.com/fiozxr/blockmate/blob/main/docs/troubleshooting.md" target="_blank" rel="noreferrer">Troubleshooting <span>↗</span></a>
+          </div>
+        </div>
+      </section>
+
+      <!-- STATUS MATRIX -->
+      <section class="section" id="status">
+        <div class="container">
+          <div class="section-head reveal">
+            <span class="eyebrow">04 / Transparency</span>
+            <h2>Honest engineering status.</h2>
+            <p>Unimplemented Minecraft actions are explicitly marked unsupported and hidden from the AI planner.</p>
+          </div>
+          <div class="table-wrap reveal">
+            <table>
+              <thead>
+                <tr>
+                  <th>Subsystem</th>
+                  <th>Status</th>
+                  <th>Verification</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Microsoft Device-Code Auth &amp; Encrypted Token Vault</td>
+                  <td><span class="badge implemented">Implemented</span></td>
+                  <td><code>prismarine-auth</code> + AES-256-GCM unit verified</td>
+                </tr>
+                <tr>
+                  <td>RakNet UDP 19132 &amp; NetherNet UDP 7551 Discovery</td>
+                  <td><span class="badge implemented">Implemented</span></td>
+                  <td>Real UDP loopback protocol test passing</td>
+                </tr>
+                <tr>
+                  <td>Ollama &amp; OpenAI-Compatible Provider Manager</td>
+                  <td><span class="badge implemented">Implemented</span></td>
+                  <td>Mock HTTP streaming, masking &amp; fallback tested</td>
+                </tr>
+                <tr>
+                  <td>SQLite Memory, Dashboard (8 Views) &amp; Live Logs</td>
+                  <td><span class="badge implemented">Implemented</span></td>
+                  <td>Live REST/WS &amp; origin-rejection tested</td>
+                </tr>
+                <tr>
+                  <td>3D A* Navigation, Follow, Mine &amp; Block Place</td>
+                  <td><span class="badge experimental">Experimental</span></td>
+                  <td>Pathfinder tested; live BDS testing required</td>
+                </tr>
+                <tr>
+                  <td>Full Subchunk Decoding, Crafting, Blueprints, Trading</td>
+                  <td><span class="badge unsupported">Unsupported</span></td>
+                  <td>Hidden from AI planner until implemented</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- CONTACT -->
+      <section class="section" id="contact">
+        <div class="container contact-grid">
+          <div class="reveal">
+            <span class="eyebrow">05 / Community</span>
+            <h2>Built in the open.<br />Connected directly.</h2>
+            <p class="lead-sm">Report Bedrock compatibility findings, suggest skills, or reach out to the maintainer directly.</p>
+            <div class="channel-list">
+              <a class="channel spotlight" href="https://github.com/fiozxr/blockmate/issues/new?template=bug_report.md" target="_blank" rel="noreferrer">
+                <div><strong>Report a Bug</strong><span>Structured GitHub Issue template</span></div>
+                <span>↗</span>
+              </a>
+              <a class="channel spotlight" href="https://github.com/fiozxr/blockmate/issues/new?template=feature_request.md" target="_blank" rel="noreferrer">
+                <div><strong>Feature Request</strong><span>New skills, transports, or AI providers</span></div>
+                <span>↗</span>
+              </a>
+              <a class="channel spotlight" href="https://github.com/fiozxr/blockmate/discussions" target="_blank" rel="noreferrer">
+                <div><strong>GitHub Discussions</strong><span>Q&amp;A, setup help &amp; roadmap</span></div>
+                <span>↗</span>
+              </a>
+              <a class="channel spotlight" href="mailto:fiozurrahman@gmail.com?subject=BLOCKMATE%20Inquiry">
+                <div><strong>Email Maintainer</strong><span>fiozurrahman@gmail.com</span></div>
+                <span>→</span>
+              </a>
+            </div>
+          </div>
+
+          <form class="card spotlight contact-form reveal" style="--delay: 0.1s" id="contact-form">
+            <h3>Direct Dispatch</h3>
+            <p class="form-note">Routes directly to GitHub Issues or your email client — zero trackers.</p>
+            <label>
+              Topic
+              <select id="msg-type">
+                <option value="bug">Bug Report</option>
+                <option value="feature">Feature Request</option>
+                <option value="question">Question / Support</option>
+              </select>
+            </label>
+            <label>
+              Subject
+              <input id="msg-subject" type="text" placeholder="e.g. Android NetherNet discovery feedback" required />
+            </label>
+            <label>
+              Message
+              <textarea id="msg-body" rows="4" placeholder="OS, Node.js version, Bedrock version, and details…" required></textarea>
+            </label>
+            <div class="form-actions">
+              <button type="button" class="btn btn-primary magnetic" id="send-github">Open GitHub Issue</button>
+              <button type="button" class="btn btn-secondary magnetic" id="send-email">Send Email</button>
+            </div>
+          </form>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="container footer-inner">
+        <div>
+          <strong>BLOCKMATE</strong> · MIT · <a href="https://github.com/fiozxr" target="_blank" rel="noreferrer">@fiozxr</a> ·
+          <a href="mailto:fiozurrahman@gmail.com">fiozurrahman@gmail.com</a>
+        </div>
+        <div class="footer-links">
+          <a href="https://github.com/fiozxr/blockmate" target="_blank" rel="noreferrer">Repo</a>
+          <a href="https://github.com/fiozxr/blockmate/blob/main/CONTRIBUTING.md" target="_blank" rel="noreferrer">Contributing</a>
+          <a href="https://github.com/fiozxr/blockmate/blob/main/SECURITY.md" target="_blank" rel="noreferrer">Security</a>
+          <a href="https://github.com/fiozxr/blockmate/blob/main/LICENSE" target="_blank" rel="noreferrer">MIT</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="./app.js"></script>
+  </body>
+</html>

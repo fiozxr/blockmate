@@ -1,0 +1,578 @@
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import {
+  TASK_PRIORITIES,
+  type AppConfig,
+  type AutonomyMode,
+  type ChatMessage,
+  type CompanionActivity,
+  type CompanionStatus,
+  type PerformanceMetrics,
+  type WorldSnapshot,
+} from '@blockmate/shared-types';
+import type { MinecraftAdapter } from '@blockmate/minecraft';
+import type { PerceptionStore } from '@blockmate/perception';
+import type { MemoryStore } from '@blockmate/memory';
+import { BedrockPathfinder } from '@blockmate/navigation';
+import type { SkillRegistry } from '@blockmate/skills';
+import { TaskScheduler } from '@blockmate/planner';
+import {
+  buildCompanionSystemPrompt,
+  classifyFastIntent,
+  type ConversationStore,
+} from '@blockmate/conversation';
+import { extractJsonFromText } from '@blockmate/ai-core';
+import type { AIProviderManager } from '@blockmate/ai-providers';
+import type { BlockmateDatabase } from '@blockmate/storage';
+import type { ConfigManager } from '@blockmate/core';
+import type { SubsystemLogger } from '@blockmate/logging';
+
+const PlannedActionResponseSchema = z.object({
+  reply: z.string().min(1).max(600),
+  actions: z
+    .array(
+      z.object({
+        skillId: z.string().min(1).max(64),
+        params: z.record(z.unknown()).default({}),
+      }),
+    )
+    .max(6)
+    .default([]),
+});
+
+export interface AgentEvents {
+  onStatus?: (status: CompanionStatus) => void;
+  onActivity?: (activity: CompanionActivity) => void;
+  onChat?: (msg: ChatMessage) => void;
+  onWorldState?: (world: WorldSnapshot) => void;
+}
+
+export class CompanionAgent {
+  public readonly pathfinder = new BedrockPathfinder();
+  public readonly scheduler: TaskScheduler;
+
+  private readonly startedAt = Date.now();
+  private lastCpuUsage = process.cpuUsage();
+  private lastCpuSampleAt = Date.now();
+  private lastCpuPercent = 0;
+
+  private packetsReceived = 0;
+  private packetsSent = 0;
+  private followingPlayer: string | null = null;
+  private lastDecisionAt: number | null = null;
+  private survivalTimer: NodeJS.Timeout | null = null;
+  private observationTimer: NodeJS.Timeout | null = null;
+  private unsubscribers: Array<() => void> = [];
+  private activities: CompanionActivity[] = [];
+  private lastSurvivalAlertAt = 0;
+
+  constructor(
+    private readonly db: BlockmateDatabase,
+    private readonly configManager: ConfigManager,
+    private readonly adapter: MinecraftAdapter,
+    private readonly perception: PerceptionStore,
+    private readonly memory: MemoryStore,
+    private readonly skills: SkillRegistry,
+    private readonly conversation: ConversationStore,
+    private readonly providers: AIProviderManager,
+    private readonly events: AgentEvents = {},
+    private readonly logger?: SubsystemLogger,
+  ) {
+    this.scheduler = new TaskScheduler(
+      db,
+      skills,
+      () => ({
+        adapter: this.adapter,
+        perception: this.perception,
+        memory: this.memory,
+        pathfinder: this.pathfinder,
+        logger: this.logger,
+      }),
+      {
+        onTaskUpdate: () => this.emitStatus(),
+        onTaskComplete: (task, res) => {
+          if (task.skillId === 'follow_player') this.followingPlayer = null;
+          this.recordActivity(
+            'skill',
+            res.success ? `Completed: ${task.title}` : `Failed: ${task.title}`,
+            res.message,
+            res.success ? 'success' : task.status === 'cancelled' ? 'info' : 'warning',
+          );
+          if (task.status === 'failed' || (task.status === 'completed' && res.message)) {
+            const cfg = this.configManager.get();
+            if (cfg.agent.chatFrequency !== 'quiet' && task.priority <= TASK_PRIORITIES.USER_INSTRUCTION) {
+              this.emitAgentChat(res.message, { taskId: task.id });
+            }
+          }
+          this.emitStatus();
+        },
+        onQueueChange: () => this.emitStatus(),
+      },
+      logger,
+    );
+
+    this.loadRecentActivities();
+  }
+
+  start(): void {
+    this.stop();
+    this.perception.attach(this.adapter);
+
+    this.unsubscribers.push(
+      this.adapter.on('packetStats', (s) => {
+        this.packetsReceived = s.received;
+        this.packetsSent = s.sent;
+      }),
+      this.adapter.on('chat', (ev) => {
+        const cfg = this.configManager.get();
+        if (!cfg.agent.respondToInGameChat) return;
+        const botName = this.adapter.getStatus().target?.username?.toLowerCase();
+        if (ev.sourceName && botName && ev.sourceName.toLowerCase() === botName) return;
+        if (!ev.sourceName) return; // ignore raw system banners
+        void this.handleUserMessage(ev.message, 'minecraft', ev.sourceName);
+      }),
+      this.adapter.on('spawn', (ev) => {
+        this.recordActivity(
+          'system',
+          `Spawned in ${ev.dimension} (${ev.gameMode})`,
+          `Position (${ev.position.x.toFixed(1)}, ${ev.position.y.toFixed(1)}, ${ev.position.z.toFixed(1)})`,
+          'success',
+        );
+        this.emitStatus();
+      }),
+      this.adapter.on('disconnect', (ev) => {
+        if (!ev.expected) {
+          this.scheduler.cancelAll('Disconnected from server');
+          this.followingPlayer = null;
+          this.recordActivity('system', 'Disconnected from world', ev.reason, 'warning');
+        }
+        this.emitStatus();
+      }),
+      this.configManager.onChange((cfg) => {
+        this.providers.setMaxConcurrent(cfg.ai.maxConcurrentRequests);
+        this.restartTimers(cfg);
+        this.emitStatus();
+      }),
+    );
+
+    this.restartTimers(this.configManager.get());
+  }
+
+  stop(): void {
+    for (const unsub of this.unsubscribers) unsub();
+    this.unsubscribers = [];
+    if (this.survivalTimer) {
+      clearInterval(this.survivalTimer);
+      this.survivalTimer = null;
+    }
+    if (this.observationTimer) {
+      clearInterval(this.observationTimer);
+      this.observationTimer = null;
+    }
+    this.perception.detach();
+  }
+
+  shutdown(): void {
+    this.scheduler.cancelAll('Application shutting down');
+    this.adapter.stopMovement();
+    this.stop();
+  }
+
+  private restartTimers(cfg: AppConfig): void {
+    if (this.observationTimer) clearInterval(this.observationTimer);
+    if (this.survivalTimer) clearInterval(this.survivalTimer);
+
+    this.observationTimer = setInterval(() => {
+      this.events.onWorldState?.(this.perception.getSnapshot());
+      this.emitStatus();
+    }, cfg.performance.observationInterval);
+    this.observationTimer.unref?.();
+
+    this.survivalTimer = setInterval(() => {
+      this.runSurvivalCheck();
+    }, 2000);
+    this.survivalTimer.unref?.();
+  }
+
+  private runSurvivalCheck(): void {
+    const cfg = this.configManager.get();
+    if (!cfg.agent.survivalEnabled) return;
+    if (cfg.agent.autonomy === 'manual') return;
+    if (this.adapter.getStatus().state !== 'CONNECTED') return;
+
+    const snap = this.perception.getSnapshot();
+    const closeHostile = snap.nearbyEntities.find((e) => e.isHostile && (e.distance ?? 99) < 5.5);
+
+    if (closeHostile && snap.health <= 10) {
+      const now = Date.now();
+      if (now - this.lastSurvivalAlertAt > 8000) {
+        this.lastSurvivalAlertAt = now;
+        this.recordActivity(
+          'survival',
+          'Low health near hostile mob — retreating',
+          `${closeHostile.type} at ${(closeHostile.distance ?? 0).toFixed(1)}m, health ${snap.health}/${snap.maxHealth}`,
+          'warning',
+        );
+        this.scheduler.enqueue({
+          title: 'Escape danger',
+          priority: TASK_PRIORITIES.SAFETY,
+          skillId: 'escape_danger',
+          parameters: { durationMs: 2500 },
+        });
+      }
+    }
+  }
+
+  setAutonomyMode(mode: AutonomyMode): void {
+    this.configManager.update({ agent: { ...this.configManager.get().agent, autonomy: mode } });
+    this.recordActivity('system', `Autonomy mode set to ${mode}`, undefined, 'info');
+  }
+
+  interrupt(reason = 'Stopped by user'): void {
+    this.scheduler.cancelAll(reason);
+    this.adapter.stopMovement();
+    this.followingPlayer = null;
+    this.recordActivity('task', 'All tasks interrupted', reason, 'info');
+    this.emitStatus();
+  }
+
+  getMetrics(): PerformanceMetrics {
+    const now = Date.now();
+    const elapsedMs = Math.max(1, now - this.lastCpuSampleAt);
+    const diff = process.cpuUsage(this.lastCpuUsage);
+    this.lastCpuUsage = process.cpuUsage();
+    this.lastCpuSampleAt = now;
+    this.lastCpuPercent = Math.min(100, ((diff.user + diff.system) / 1000 / elapsedMs) * 100);
+
+    const mem = process.memoryUsage();
+    const pm = this.providers.metrics;
+
+    return {
+      uptimeMs: now - this.startedAt,
+      cpuPercent: Number(this.lastCpuPercent.toFixed(1)),
+      memoryRssMb: Number((mem.rss / 1024 / 1024).toFixed(1)),
+      heapUsedMb: Number((mem.heapUsed / 1024 / 1024).toFixed(1)),
+      llmRequestsTotal: pm.requestsTotal,
+      llmRequestsFailed: pm.requestsFailed,
+      llmAvgLatencyMs: Number(pm.avgLatencyMs.toFixed(0)),
+      llmTokensPrompt: pm.promptTokens,
+      llmTokensCompletion: pm.completionTokens,
+      packetsReceived: this.packetsReceived,
+      packetsSent: this.packetsSent,
+      activeTaskCount: (this.scheduler.getActiveTask() ? 1 : 0) + this.scheduler.getQueuedTasks().length,
+    };
+  }
+
+  getStatus(): CompanionStatus {
+    const activeProvider = this.providers.getActiveProvider();
+    const availability = this.providers.getAvailability();
+    return {
+      autonomyMode: this.configManager.get().agent.autonomy,
+      activeTask: this.scheduler.getActiveTask(),
+      queuedTasks: this.scheduler.getQueuedTasks(),
+      activeGoal: this.scheduler.getActiveGoal(),
+      followingPlayer: this.followingPlayer,
+      aiAvailable: availability.available,
+      aiPausedReason: availability.reason,
+      activeProviderId: activeProvider?.id ?? null,
+      activeProviderName: activeProvider?.name ?? null,
+      activeModel: activeProvider?.model ?? null,
+      lastDecisionAt: this.lastDecisionAt,
+      metrics: this.getMetrics(),
+    };
+  }
+
+  getRecentActivities(limit = 50): CompanionActivity[] {
+    return this.activities.slice(-limit);
+  }
+
+  async handleUserMessage(
+    text: string,
+    source: 'dashboard' | 'minecraft',
+    speakerName?: string,
+  ): Promise<ChatMessage> {
+    const clean = text.trim();
+    const userMsg = this.conversation.addMessage({
+      role: 'user',
+      content: clean,
+      source,
+      speakerName,
+    });
+    this.events.onChat?.(userMsg);
+    this.lastDecisionAt = Date.now();
+
+    const cfg = this.configManager.get();
+    const intent = classifyFastIntent(clean);
+
+    // Fast deterministic paths (zero LLM overhead, instant response)
+    if (intent.kind === 'stop' || intent.kind === 'stay') {
+      this.interrupt(intent.kind === 'stay' ? 'Staying in place' : 'Stopped on request');
+      return this.emitAgentChat(
+        intent.kind === 'stay' ? 'Okay, staying right here.' : 'Stopped everything.',
+        { intent: intent.kind },
+      );
+    }
+
+    if (intent.kind === 'status') {
+      const conn = this.adapter.getStatus();
+      const task = this.scheduler.getActiveTask();
+      const snap = this.perception.getSnapshot();
+      const msg =
+        conn.state !== 'CONNECTED'
+          ? `Currently ${conn.state}. Ready when you connect me to a world.`
+          : `I'm in ${snap.dimension} at (${snap.position.x.toFixed(0)}, ${snap.position.y.toFixed(0)}, ${snap.position.z.toFixed(0)}), HP ${snap.health}/${snap.maxHealth}, hunger ${snap.hunger}/${snap.maxHunger}. ${task ? `Working on: ${task.title}.` : 'Idle and ready.'}`;
+      return this.emitAgentChat(msg, { intent: 'status' });
+    }
+
+    if (intent.kind === 'remember_location') {
+      const snap = this.perception.getSnapshot();
+      const label = intent.label;
+      this.memory.upsert({
+        category: 'world',
+        key: label.toLowerCase().replace(/\s+/g, '_'),
+        title: label,
+        content: `Saved location "${label}" in ${snap.dimension}`,
+        location: snap.position,
+        dimension: snap.dimension,
+        tags: ['location', label.toLowerCase()],
+        importance: 9,
+      });
+      this.recordActivity('memory', `Saved location "${label}"`, `(${snap.position.x.toFixed(0)}, ${snap.position.y.toFixed(0)}, ${snap.position.z.toFixed(0)})`, 'success');
+      return this.emitAgentChat(
+        `Got it — remembered "${label}" at (${snap.position.x.toFixed(0)}, ${snap.position.y.toFixed(0)}, ${snap.position.z.toFixed(0)}).`,
+        { intent: 'remember_location' },
+      );
+    }
+
+    if (intent.kind === 'go_to_location') {
+      const mem = this.memory.findLocation(intent.label);
+      if (!mem?.location) {
+        return this.emitAgentChat(`I don't have a saved location for "${intent.label}" yet.`, {
+          intent: 'go_to_location',
+        });
+      }
+      if (this.adapter.getStatus().state !== 'CONNECTED') {
+        return this.emitAgentChat(`I know where "${mem.title}" is, but I'm not connected to a world right now.`, {
+          intent: 'go_to_location',
+        });
+      }
+      const task = this.scheduler.enqueue({
+        title: `Navigate to ${mem.title}`,
+        priority: TASK_PRIORITIES.USER_INSTRUCTION,
+        skillId: 'navigate_to',
+        parameters: { locationName: mem.title },
+      });
+      return this.emitAgentChat(`Heading back to ${mem.title}.`, {
+        intent: 'go_to_location',
+        taskId: task.id,
+      });
+    }
+
+    if (intent.kind === 'follow' || intent.kind === 'come_here') {
+      if (this.adapter.getStatus().state !== 'CONNECTED') {
+        return this.emitAgentChat('Connect me to a Bedrock world first and I will follow you!', {
+          intent: intent.kind,
+        });
+      }
+      const targetName = intent.target ?? speakerName ?? (cfg.agent.ownerUsername || undefined);
+      this.followingPlayer = targetName ?? 'nearest player';
+      const task = this.scheduler.enqueue({
+        title: `Follow ${this.followingPlayer}`,
+        priority: TASK_PRIORITIES.USER_INSTRUCTION,
+        skillId: 'follow_player',
+        parameters: { playerName: targetName, distance: cfg.agent.followDistance },
+      });
+      return this.emitAgentChat(`On my way — following ${this.followingPlayer}.`, {
+        intent: intent.kind,
+        taskId: task.id,
+      });
+    }
+
+    if (intent.kind === 'jump') {
+      if (this.adapter.getStatus().state !== 'CONNECTED') {
+        return this.emitAgentChat('I need to be in a world to jump.', { intent: 'jump' });
+      }
+      const task = this.scheduler.enqueue({
+        title: 'Jump',
+        priority: TASK_PRIORITIES.USER_INSTRUCTION,
+        skillId: 'jump',
+      });
+      return this.emitAgentChat('Jumping!', { intent: 'jump', taskId: task.id });
+    }
+
+    if (intent.kind === 'attack_nearest') {
+      if (this.adapter.getStatus().state !== 'CONNECTED') {
+        return this.emitAgentChat('I need to be connected to defend you.', { intent: 'attack_nearest' });
+      }
+      const task = this.scheduler.enqueue({
+        title: 'Attack nearest hostile',
+        priority: TASK_PRIORITIES.SAFETY,
+        skillId: 'attack_entity',
+        parameters: { nearestHostile: true },
+      });
+      return this.emitAgentChat('Checking for nearby hostiles!', { intent: 'attack_nearest', taskId: task.id });
+    }
+
+    // LLM reasoning path (strictly validated against SkillRegistry)
+    const availableSkills = this.skills
+      .list(true)
+      .map((s) => ({ id: s.id, description: s.description }));
+
+    const systemPrompt = buildCompanionSystemPrompt({
+      personality: cfg.agent.personality,
+      worldSummary: this.perception.summarizeForLLM(),
+      memorySummary: cfg.agent.memoryEnabled ? this.memory.buildPromptContext(10) : 'Memory disabled.',
+      availableSkills,
+      autonomyMode: cfg.agent.autonomy,
+      activeTaskTitle: this.scheduler.getActiveTask()?.title,
+    });
+
+    const messages = [
+      { role: 'system' as const, content: systemPrompt },
+      ...this.conversation.toLLMMessages(cfg.ai.maxHistoryMessages),
+    ];
+
+    try {
+      const response = await this.providers.generateForRole(
+        'conversation',
+        {
+          messages,
+          jsonMode: true,
+          timeoutMs: cfg.ai.requestTimeout,
+        },
+        cfg.ai.routing,
+        cfg.ai.tokenBudgetPerRequest,
+      );
+
+      let replyText = response.content.trim();
+      let plannedActions: Array<{ skillId: string; params: Record<string, unknown> }> = [];
+
+      try {
+        const json = extractJsonFromText(response.content);
+        const validated = PlannedActionResponseSchema.safeParse(json);
+        if (validated.success) {
+          replyText = validated.data.reply;
+          plannedActions = validated.data.actions;
+        }
+      } catch {
+        // Model replied with plain natural language — keep it honestly with zero actions
+        this.logger?.debug('AI response was plain text; skipping action execution');
+      }
+
+      const validActions = plannedActions.filter((a) => {
+        const s = this.skills.get(a.skillId);
+        return s !== null && s.supportStatus !== 'unsupported';
+      });
+
+      if (validActions.length === 1) {
+        this.scheduler.enqueue({
+          title: `Execute ${validActions[0]!.skillId}`,
+          priority: TASK_PRIORITIES.USER_INSTRUCTION,
+          skillId: validActions[0]!.skillId,
+          parameters: validActions[0]!.params,
+        });
+      } else if (validActions.length > 1) {
+        this.scheduler.createGoal(
+          clean,
+          replyText.slice(0, 80),
+          validActions.map((a) => ({
+            title: `Execute ${a.skillId}`,
+            priority: TASK_PRIORITIES.USER_INSTRUCTION,
+            skillId: a.skillId,
+            parameters: a.params,
+          })),
+        );
+      }
+
+      return this.emitAgentChat(replyText || "I heard you, but didn't get a clear response.", {
+        providerId: response.providerId,
+        model: response.model,
+        latencyMs: response.latencyMs,
+      });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.logger?.warn('AI provider unavailable; degrading gracefully', { error: reason });
+      this.recordActivity('system', 'AI provider unavailable', reason, 'warning');
+      return this.emitAgentChat(
+        `My AI provider is currently unavailable (${reason}). Deterministic commands like "follow me", "stop", "stay", "status", and "remember this as home" still work.`,
+        { fallbackUsed: true },
+      );
+    }
+  }
+
+  private emitAgentChat(content: string, metadata?: ChatMessage['metadata']): ChatMessage {
+    const msg = this.conversation.addMessage({
+      role: 'assistant',
+      content,
+      source: 'agent',
+      speakerName: 'BLOCKMATE',
+      metadata,
+    });
+    this.events.onChat?.(msg);
+
+    if (this.adapter.getStatus().state === 'CONNECTED') {
+      void this.adapter.sendChat(content).catch(() => undefined);
+    }
+    return msg;
+  }
+
+  private recordActivity(
+    kind: CompanionActivity['kind'],
+    summary: string,
+    detail: string | undefined,
+    status: CompanionActivity['status'],
+  ): void {
+    const item: CompanionActivity = {
+      id: randomUUID(),
+      kind,
+      summary,
+      detail,
+      status,
+      timestamp: Date.now(),
+    };
+    this.activities.push(item);
+    if (this.activities.length > 150) {
+      this.activities.splice(0, this.activities.length - 150);
+    }
+    try {
+      this.db.db
+        .prepare(
+          `INSERT INTO activities (id, kind, summary, detail, status, timestamp)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(item.id, item.kind, item.summary, item.detail ?? null, item.status, item.timestamp);
+    } catch {
+      // ignore non-critical activity write errors
+    }
+    this.events.onActivity?.(item);
+  }
+
+  private loadRecentActivities(): void {
+    try {
+      const rows = this.db.db
+        .prepare('SELECT * FROM activities ORDER BY timestamp DESC LIMIT 50')
+        .all() as unknown as Array<{
+        id: string;
+        kind: CompanionActivity['kind'];
+        summary: string;
+        detail: string | null;
+        status: CompanionActivity['status'];
+        timestamp: number;
+      }>;
+      this.activities = rows.reverse().map((r) => ({
+        id: r.id,
+        kind: r.kind,
+        summary: r.summary,
+        detail: r.detail ?? undefined,
+        status: r.status,
+        timestamp: r.timestamp,
+      }));
+    } catch {
+      this.activities = [];
+    }
+  }
+
+  private emitStatus(): void {
+    this.events.onStatus?.(this.getStatus());
+  }
+}

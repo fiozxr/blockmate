@@ -1,0 +1,932 @@
+import bedrock, { type Client, type ClientOptions } from 'bedrock-protocol';
+import type {
+  ConnectionState,
+  ConnectionStatus,
+  ConnectionTarget,
+  EntityInfo,
+  InventoryItem,
+  PlayerInfo,
+  ResolvedTransport,
+  StructuredError,
+  Vec3,
+  WorldSnapshot,
+} from '@blockmate/shared-types';
+import {
+  BEDROCK_ADAPTER_CAPABILITIES,
+  computeLookAngles,
+  isHazardBlockName,
+  isHostileEntityType,
+  isNonSolidBlockName,
+  type AdapterCapabilities,
+  type AdapterEvents,
+  type AdapterListener,
+  type MinecraftAdapter,
+  type MovementInput,
+} from '@blockmate/minecraft';
+import type { AuthManager } from '@blockmate/authentication';
+import { BlockmateError, toStructuredError } from '@blockmate/core';
+import type { SubsystemLogger } from '@blockmate/logging';
+
+interface LoosePacket {
+  [key: string]: unknown;
+}
+
+const DEFAULT_POSITION: Vec3 = { x: 0, y: 64, z: 0 };
+
+// Bedrock player_auth_input bit flags
+const INPUT_FLAG_JUMPING = 1n << 6n;
+const INPUT_FLAG_SNEAKING = 1n << 1n;
+const INPUT_FLAG_SPRINTING = 1n << 2n;
+const INPUT_FLAG_UP = 1n << 16n;
+const INPUT_FLAG_DOWN = 1n << 17n;
+const INPUT_FLAG_LEFT = 1n << 18n;
+const INPUT_FLAG_RIGHT = 1n << 19n;
+
+export interface BedrockClientAdapterOptions {
+  authManager: AuthManager;
+  logger?: SubsystemLogger;
+  autoReconnect?: boolean;
+  maxReconnectAttempts?: number;
+}
+
+export class BedrockClientAdapter implements MinecraftAdapter {
+  public readonly capabilities: AdapterCapabilities = { ...BEDROCK_ADAPTER_CAPABILITIES };
+
+  private readonly authManager: AuthManager;
+  private readonly logger?: SubsystemLogger;
+  private readonly listeners = new Map<keyof AdapterEvents, Set<AdapterListener<never>>>();
+
+  private client: Client | null = null;
+  private status: ConnectionStatus = {
+    state: 'DISCONNECTED',
+    target: null,
+    transport: null,
+    connectedSince: null,
+    reconnectAttempt: 0,
+    latencyMs: null,
+    error: null,
+    spawnConfirmed: false,
+    protocolVersion: null,
+    movementAuthority: 'unknown',
+  };
+
+  private autoReconnect: boolean;
+  private maxReconnectAttempts: number;
+  private manualDisconnect = false;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private tickTimer: NodeJS.Timeout | null = null;
+  private tickCounter = 0n;
+
+  private runtimeEntityId = '0';
+  private position: Vec3 = { ...DEFAULT_POSITION };
+  private yaw = 0;
+  private pitch = 0;
+  private onGround = true;
+  private dimension = 'overworld';
+  private gameMode = 'survival';
+  private timeOfDay = 0;
+  private health = 20;
+  private maxHealth = 20;
+  private hunger = 20;
+  private maxHunger = 20;
+  private oxygen = 300;
+  private selectedSlot = 0;
+  private inventory = new Map<number, InventoryItem>();
+  private players = new Map<string, PlayerInfo>();
+  private entities = new Map<string, EntityInfo>();
+  private movement: MovementInput = {};
+  private packetsReceived = 0;
+  private packetsSent = 0;
+  private startGameSeen = false;
+  private spawnSeen = false;
+
+  constructor(options: BedrockClientAdapterOptions) {
+    this.authManager = options.authManager;
+    this.logger = options.logger;
+    this.autoReconnect = options.autoReconnect ?? true;
+    this.maxReconnectAttempts = options.maxReconnectAttempts ?? 5;
+  }
+
+  get transport(): ResolvedTransport | null {
+    return this.status.transport;
+  }
+
+  setAutoReconnect(enabled: boolean): void {
+    this.autoReconnect = enabled;
+  }
+
+  on<K extends keyof AdapterEvents>(event: K, listener: AdapterListener<K>): () => void {
+    let set = this.listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(event, set);
+    }
+    set.add(listener as AdapterListener<never>);
+    return () => {
+      this.listeners.get(event)?.delete(listener as AdapterListener<never>);
+    };
+  }
+
+  private emit<K extends keyof AdapterEvents>(event: K, payload: AdapterEvents[K]): void {
+    const set = this.listeners.get(event);
+    if (!set) return;
+    for (const fn of set) {
+      try {
+        (fn as AdapterListener<K>)(payload);
+      } catch {
+        // isolate subscriber errors
+      }
+    }
+  }
+
+  private transition(state: ConnectionState, patch: Partial<ConnectionStatus> = {}): void {
+    this.status = {
+      ...this.status,
+      ...patch,
+      state,
+    };
+    this.logger?.info(`Connection state -> ${state}`, {
+      target: this.status.target ? `${this.status.target.host}:${this.status.target.port}` : null,
+      transport: this.status.transport,
+      error: this.status.error?.code,
+    });
+    this.emit('status', this.getStatus());
+  }
+
+  getStatus(): ConnectionStatus {
+    return structuredClone(this.status);
+  }
+
+  getWorldSnapshot(): WorldSnapshot {
+    const timeMod = ((this.timeOfDay % 24000) + 24000) % 24000;
+    return {
+      connected: this.status.state === 'CONNECTED',
+      dimension: this.dimension,
+      timeOfDay: this.timeOfDay,
+      isNight: timeMod >= 12542 && timeMod <= 23459,
+      gameMode: this.gameMode,
+      position: { ...this.position },
+      yaw: this.yaw,
+      pitch: this.pitch,
+      onGround: this.onGround,
+      health: this.health,
+      maxHealth: this.maxHealth,
+      hunger: this.hunger,
+      maxHunger: this.maxHunger,
+      oxygen: this.oxygen,
+      selectedSlot: this.selectedSlot,
+      inventory: [...this.inventory.values()].sort((a, b) => a.slot - b.slot),
+      nearbyPlayers: [...this.players.values()],
+      nearbyEntities: [...this.entities.values()],
+      trackedBlockCount: 0,
+      updatedAt: Date.now(),
+    };
+  }
+
+  async connect(target: ConnectionTarget): Promise<void> {
+    this.clearReconnectTimer();
+    this.manualDisconnect = false;
+    await this.cleanupClient();
+
+    this.startGameSeen = false;
+    this.spawnSeen = false;
+    this.inventory.clear();
+    this.players.clear();
+    this.entities.clear();
+    this.movement = {};
+    this.tickCounter = 0n;
+
+    this.transition('SERVER_SELECTED', {
+      target: structuredClone(target),
+      error: null,
+      spawnConfirmed: false,
+      connectedSince: null,
+      movementAuthority: 'unknown',
+    });
+
+    const isOffline = Boolean(target.offline);
+    const authState = this.authManager.getState();
+
+    if (!isOffline) {
+      this.transition('AUTHENTICATING');
+    }
+
+    const opts: ClientOptions = {
+      host: target.host,
+      port: target.port,
+      offline: isOffline,
+      username: isOffline
+        ? (target.username || 'BlockmateBot')
+        : (authState.profile?.gamertag || target.username || 'BlockmateBot'),
+      version: target.version || undefined,
+      connectTimeout: 12000,
+      pingTimeout: target.transport === 'nethernet' ? 8000 : 2500,
+      skipPing: target.transport === 'raknet' && Boolean(target.version),
+      followPort: true,
+      profilesFolder: false,
+      conLog: (msg: unknown) => {
+        this.logger?.debug(String(msg));
+      },
+    };
+
+    if (target.transport && target.transport !== 'auto') {
+      opts.transport = target.transport;
+    }
+
+    if (target.transport === 'nethernet' || target.networkId) {
+      opts.transport = 'nethernet';
+      opts.nethernet = {
+        webrtcBackend: 'werift',
+        signalling: 'lan',
+        ...(target.networkId ? { networkId: target.networkId } : {}),
+      };
+    }
+
+    if (!isOffline) {
+      opts.authflow = this.authManager.getAuthflow();
+    }
+
+    this.transition('CONNECTING', {
+      transport: opts.transport ?? 'raknet',
+      protocolVersion: target.version ?? null,
+    });
+
+    try {
+      const client = bedrock.createClient(opts);
+      this.client = client;
+      this.attachPacketHandlers(client, target);
+    } catch (err) {
+      const structured = toStructuredError(err, 'CONNECTION_FAILED');
+      this.transition('FAILED', { error: structured });
+      throw new BlockmateError(structured.code, structured.message, { cause: err });
+    }
+  }
+
+  private attachPacketHandlers(client: Client, target: ConnectionTarget): void {
+    const anyClient = client as unknown as {
+      options?: { transport?: ResolvedTransport; version?: string };
+      entityId?: bigint;
+      on: (ev: string, fn: (...args: unknown[]) => void) => void;
+    };
+
+    client.on('connect_allowed', () => {
+      const resolved = anyClient.options?.transport ?? this.status.transport ?? 'raknet';
+      this.transition('SPAWNING', {
+        transport: resolved,
+        protocolVersion: anyClient.options?.version ?? this.status.protocolVersion,
+      });
+    });
+
+    anyClient.on('start_game', (pkt: unknown) => {
+      this.packetsReceived++;
+      const p = pkt as LoosePacket;
+      this.startGameSeen = true;
+
+      if (p['runtime_entity_id'] !== undefined) {
+        this.runtimeEntityId = String(p['runtime_entity_id']);
+      } else if (anyClient.entityId !== undefined) {
+        this.runtimeEntityId = String(anyClient.entityId);
+      }
+
+      const pos = p['player_position'] as Vec3 | undefined;
+      if (pos && typeof pos.x === 'number') {
+        this.position = { x: pos.x, y: pos.y, z: pos.z };
+      }
+
+      const rot = p['rotation'] as { x?: number; z?: number } | undefined;
+      if (rot) {
+        this.pitch = rot.x ?? 0;
+        this.yaw = rot.z ?? 0;
+      }
+
+      if (typeof p['dimension'] === 'string') {
+        this.dimension = p['dimension'];
+      }
+      if (typeof p['player_gamemode'] === 'string') {
+        this.gameMode = p['player_gamemode'];
+      }
+
+      const authMode = String(p['movement_authority'] ?? p['authoritative_movement'] ?? '').toLowerCase();
+      const movementAuthority: ConnectionStatus['movementAuthority'] = authMode.includes('rewind')
+        ? 'server_with_rewind'
+        : authMode.includes('server')
+          ? 'server'
+          : authMode.includes('client')
+            ? 'client'
+            : 'server';
+
+      this.transition('INITIALIZING', {
+        movementAuthority,
+        protocolVersion: anyClient.options?.version ?? this.status.protocolVersion,
+        transport: anyClient.options?.transport ?? this.status.transport,
+      });
+
+      this.tryFinalizeSpawn();
+    });
+
+    anyClient.on('spawn', () => {
+      this.spawnSeen = true;
+      this.tryFinalizeSpawn();
+    });
+
+    anyClient.on('play_status', (pkt: unknown) => {
+      this.packetsReceived++;
+      const p = pkt as LoosePacket;
+      if (p['status'] === 'player_spawn') {
+        this.spawnSeen = true;
+        this.tryFinalizeSpawn();
+      } else if (p['status'] === 'failed_client' || p['status'] === 'failed_spawn') {
+        this.transition('FAILED', {
+          error: {
+            code: p['status'] === 'failed_client' ? 'PROTOCOL_MISMATCH' : 'SPAWN_FAILED',
+            message: `Server rejected join with play_status=${String(p['status'])}`,
+            recoverable: false,
+            timestamp: Date.now(),
+          },
+        });
+      }
+    });
+
+    anyClient.on('text', (pkt: unknown) => {
+      this.packetsReceived++;
+      const p = pkt as LoosePacket;
+      const message = typeof p['message'] === 'string' ? p['message'] : '';
+      if (!message) return;
+      this.emit('chat', {
+        type: String(p['type'] ?? 'chat'),
+        sourceName: String(p['source_name'] ?? ''),
+        message,
+        xuid: typeof p['xuid'] === 'string' ? p['xuid'] : undefined,
+        timestamp: Date.now(),
+      });
+    });
+
+    anyClient.on('set_time', (pkt: unknown) => {
+      this.packetsReceived++;
+      const p = pkt as LoosePacket;
+      if (typeof p['time'] === 'number') {
+        this.timeOfDay = p['time'];
+        this.emit('time', { timeOfDay: this.timeOfDay });
+      }
+    });
+
+    anyClient.on('update_attributes', (pkt: unknown) => {
+      this.packetsReceived++;
+      const p = pkt as LoosePacket;
+      if (String(p['runtime_entity_id']) !== this.runtimeEntityId) return;
+      const attrs = p['attributes'] as Array<{ name?: string; current?: number; max?: number }> | undefined;
+      if (!Array.isArray(attrs)) return;
+
+      const patch: { health?: number; maxHealth?: number; hunger?: number; maxHunger?: number } = {};
+      for (const a of attrs) {
+        if (a.name === 'minecraft:health') {
+          if (typeof a.current === 'number') { this.health = a.current; patch.health = a.current; }
+          if (typeof a.max === 'number') { this.maxHealth = a.max; patch.maxHealth = a.max; }
+        } else if (a.name === 'minecraft:player.hunger') {
+          if (typeof a.current === 'number') { this.hunger = a.current; patch.hunger = a.current; }
+          if (typeof a.max === 'number') { this.maxHunger = a.max; patch.maxHunger = a.max; }
+        }
+      }
+      if (Object.keys(patch).length > 0) this.emit('vitals', patch);
+    });
+
+    anyClient.on('add_player', (pkt: unknown) => {
+      this.packetsReceived++;
+      const p = pkt as LoosePacket;
+      const runtimeId = String(p['runtime_id'] ?? p['runtime_entity_id'] ?? '');
+      if (!runtimeId || runtimeId === this.runtimeEntityId) return;
+      const pos = (p['position'] as Vec3 | undefined) ?? { x: 0, y: 0, z: 0 };
+      const info: PlayerInfo = {
+        runtimeId,
+        uniqueId: p['unique_id'] !== undefined ? String(p['unique_id']) : undefined,
+        username: String(p['username'] ?? 'Player'),
+        uuid: typeof p['uuid'] === 'string' ? p['uuid'] : undefined,
+        position: { x: pos.x, y: pos.y, z: pos.z },
+        yaw: typeof p['yaw'] === 'number' ? p['yaw'] : 0,
+        pitch: typeof p['pitch'] === 'number' ? p['pitch'] : 0,
+        lastSeenAt: Date.now(),
+      };
+      this.players.set(runtimeId, info);
+      this.emit('playerAdd', info);
+    });
+
+    anyClient.on('move_player', (pkt: unknown) => {
+      this.packetsReceived++;
+      const p = pkt as LoosePacket;
+      const runtimeId = String(p['runtime_id'] ?? '');
+      const pos = p['position'] as Vec3 | undefined;
+      if (!pos) return;
+      const yaw = typeof p['yaw'] === 'number' ? p['yaw'] : 0;
+      const pitch = typeof p['pitch'] === 'number' ? p['pitch'] : 0;
+      const onGround = Boolean(p['on_ground']);
+
+      if (runtimeId === this.runtimeEntityId) {
+        this.position = { x: pos.x, y: pos.y, z: pos.z };
+        this.yaw = yaw;
+        this.pitch = pitch;
+        this.onGround = onGround;
+        this.emit('position', { position: { ...this.position }, yaw, pitch, onGround });
+        return;
+      }
+
+      const player = this.players.get(runtimeId);
+      if (player) {
+        player.position = { x: pos.x, y: pos.y, z: pos.z };
+        player.yaw = yaw;
+        player.pitch = pitch;
+        player.lastSeenAt = Date.now();
+        this.emit('playerUpdate', { runtimeId, position: player.position, yaw, pitch });
+      }
+    });
+
+    anyClient.on('add_entity', (pkt: unknown) => {
+      this.packetsReceived++;
+      const p = pkt as LoosePacket;
+      const runtimeId = String(p['runtime_entity_id'] ?? '');
+      if (!runtimeId) return;
+      const type = String(p['entity_type'] ?? 'unknown');
+      const pos = (p['position'] as Vec3 | undefined) ?? { x: 0, y: 0, z: 0 };
+      const entity: EntityInfo = {
+        runtimeId,
+        uniqueId: p['unique_id'] !== undefined ? String(p['unique_id']) : undefined,
+        type,
+        position: { x: pos.x, y: pos.y, z: pos.z },
+        yaw: typeof p['yaw'] === 'number' ? p['yaw'] : 0,
+        pitch: typeof p['pitch'] === 'number' ? p['pitch'] : 0,
+        isHostile: isHostileEntityType(type),
+        isPlayer: false,
+        lastSeenAt: Date.now(),
+      };
+      this.entities.set(runtimeId, entity);
+      this.emit('entityAdd', entity);
+    });
+
+    anyClient.on('move_entity', (pkt: unknown) => {
+      this.packetsReceived++;
+      const p = pkt as LoosePacket;
+      const runtimeId = String(p['runtime_entity_id'] ?? '');
+      const pos = p['position'] as Vec3 | undefined;
+      if (!pos) return;
+      const entity = this.entities.get(runtimeId);
+      if (entity) {
+        entity.position = { x: pos.x, y: pos.y, z: pos.z };
+        entity.lastSeenAt = Date.now();
+        this.emit('entityUpdate', { runtimeId, position: entity.position });
+      }
+    });
+
+    anyClient.on('remove_entity', (pkt: unknown) => {
+      this.packetsReceived++;
+      const p = pkt as LoosePacket;
+      const id = String(p['entity_id_self'] ?? p['runtime_entity_id'] ?? '');
+      if (this.entities.delete(id)) {
+        this.emit('entityRemove', { runtimeId: id });
+      }
+      if (this.players.delete(id)) {
+        this.emit('playerRemove', { runtimeId: id });
+      }
+    });
+
+    anyClient.on('update_block', (pkt: unknown) => {
+      this.packetsReceived++;
+      const p = pkt as LoosePacket;
+      const pos = p['position'] as Vec3 | undefined;
+      if (!pos) return;
+      const runtimeId = typeof p['block_runtime_id'] === 'number' ? p['block_runtime_id'] : 0;
+      const name = typeof p['block_name'] === 'string' ? p['block_name'] : `block:${runtimeId}`;
+      this.emit('blockUpdate', {
+        position: { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
+        name,
+        runtimeId,
+        solid: !isNonSolidBlockName(name),
+        hazard: isHazardBlockName(name),
+      });
+    });
+
+    anyClient.on('inventory_content', (pkt: unknown) => {
+      this.packetsReceived++;
+      const p = pkt as LoosePacket;
+      if (p['window_id'] !== 'inventory' && p['window_id'] !== 0) return;
+      const items = p['input'] as Array<{ network_id?: number; count?: number; metadata?: number }> | undefined;
+      if (!Array.isArray(items)) return;
+      this.inventory.clear();
+      items.forEach((it, slot) => {
+        if (it && (it.network_id ?? 0) !== 0 && (it.count ?? 0) > 0) {
+          this.inventory.set(slot, {
+            slot,
+            runtimeId: it.network_id ?? 0,
+            name: `item:${it.network_id}`,
+            count: it.count ?? 1,
+            damage: it.metadata,
+          });
+        }
+      });
+      this.emit('inventory', { items: [...this.inventory.values()], selectedSlot: this.selectedSlot });
+    });
+
+    anyClient.on('inventory_slot', (pkt: unknown) => {
+      this.packetsReceived++;
+      const p = pkt as LoosePacket;
+      if (p['window_id'] !== 'inventory' && p['window_id'] !== 0) return;
+      const slot = typeof p['slot'] === 'number' ? p['slot'] : -1;
+      const item = p['item'] as { network_id?: number; count?: number; metadata?: number } | undefined;
+      if (slot < 0) return;
+      if (!item || (item.network_id ?? 0) === 0 || (item.count ?? 0) <= 0) {
+        this.inventory.delete(slot);
+      } else {
+        this.inventory.set(slot, {
+          slot,
+          runtimeId: item.network_id ?? 0,
+          name: `item:${item.network_id}`,
+          count: item.count ?? 1,
+          damage: item.metadata,
+        });
+      }
+      this.emit('inventory', { items: [...this.inventory.values()], selectedSlot: this.selectedSlot });
+    });
+
+    anyClient.on('disconnect', (pkt: unknown) => {
+      const p = pkt as LoosePacket;
+      const reason = typeof p['message'] === 'string' && p['message'].length > 0 ? p['message'] : 'Server disconnected';
+      this.logger?.warn('Disconnected by Bedrock server', { reason });
+      this.handleUnexpectedClose(target, reason);
+    });
+
+    anyClient.on('error', (err: unknown) => {
+      const structured = toStructuredError(err, 'CONNECTION_FAILED');
+      this.logger?.error('Bedrock client error', { code: structured.code, message: structured.message });
+      this.emit('error', {
+        code: structured.code,
+        message: structured.message,
+        recoverable: structured.recoverable,
+      });
+      if (this.status.state !== 'CONNECTED') {
+        this.transition('FAILED', { error: structured });
+      }
+    });
+
+    anyClient.on('close', () => {
+      this.stopTickLoop();
+      if (this.manualDisconnect) {
+        this.transition('DISCONNECTED', {
+          spawnConfirmed: false,
+          connectedSince: null,
+          reconnectAttempt: 0,
+        });
+        this.emit('disconnect', { reason: 'User disconnected', expected: true });
+      } else if (this.status.state !== 'FAILED') {
+        this.handleUnexpectedClose(target, 'Connection closed');
+      }
+    });
+  }
+
+  private tryFinalizeSpawn(): void {
+    if (this.status.state === 'CONNECTED') return;
+    if (!this.startGameSeen && !this.spawnSeen) return;
+    if (!this.spawnSeen) return;
+
+    this.transition('CONNECTED', {
+      connectedSince: Date.now(),
+      reconnectAttempt: 0,
+      spawnConfirmed: true,
+      error: null,
+    });
+    this.startTickLoop();
+    this.emit('spawn', {
+      position: { ...this.position },
+      dimension: this.dimension,
+      gameMode: this.gameMode,
+      runtimeEntityId: this.runtimeEntityId,
+    });
+  }
+
+  private handleUnexpectedClose(target: ConnectionTarget, reason: string): void {
+    this.stopTickLoop();
+    this.emit('disconnect', { reason, expected: false });
+
+    const error: StructuredError = {
+      code: 'CONNECTION_LOST',
+      message: reason,
+      recoverable: this.autoReconnect,
+      timestamp: Date.now(),
+    };
+
+    if (
+      !this.manualDisconnect &&
+      this.autoReconnect &&
+      this.status.reconnectAttempt < this.maxReconnectAttempts
+    ) {
+      const attempt = this.status.reconnectAttempt + 1;
+      const delayMs = Math.min(30000, 1500 * Math.pow(2, attempt - 1));
+      this.transition('RECONNECTING', {
+        reconnectAttempt: attempt,
+        spawnConfirmed: false,
+        connectedSince: null,
+        error,
+      });
+      this.clearReconnectTimer();
+      this.reconnectTimer = setTimeout(() => {
+        if (!this.manualDisconnect) {
+          void this.connect(target).catch(() => undefined);
+        }
+      }, delayMs);
+      this.reconnectTimer.unref?.();
+    } else {
+      this.transition('FAILED', {
+        spawnConfirmed: false,
+        connectedSince: null,
+        error,
+      });
+    }
+  }
+
+  private startTickLoop(): void {
+    this.stopTickLoop();
+    // 20 Hz lightweight tick loop only when connected
+    this.tickTimer = setInterval(() => {
+      if (!this.client || this.status.state !== 'CONNECTED') return;
+      this.tickCounter++;
+
+      const moveZ = (this.movement.forward ? 1 : 0) - (this.movement.backward ? 1 : 0);
+      const moveX = (this.movement.right ? 1 : 0) - (this.movement.left ? 1 : 0);
+
+      if (this.movement.yaw !== undefined) this.yaw = this.movement.yaw;
+      if (this.movement.pitch !== undefined) this.pitch = this.movement.pitch;
+
+      if (moveZ !== 0 || moveX !== 0) {
+        const speed = this.movement.sprint ? 0.28 : this.movement.sneak ? 0.09 : 0.21;
+        const rad = (this.yaw * Math.PI) / 180;
+        const fx = -Math.sin(rad);
+        const fz = Math.cos(rad);
+        const rx = Math.cos(rad);
+        const rz = Math.sin(rad);
+        this.position = {
+          x: this.position.x + (fx * moveZ + rx * moveX) * speed,
+          y: this.position.y,
+          z: this.position.z + (fz * moveZ + rz * moveX) * speed,
+        };
+      }
+
+      if (this.status.movementAuthority === 'client') {
+        try {
+          this.client.queue('move_player', {
+            runtime_id: Number(this.runtimeEntityId) || 0,
+            position: this.position,
+            pitch: this.pitch,
+            yaw: this.yaw,
+            head_yaw: this.yaw,
+            mode: 'normal',
+            on_ground: this.onGround,
+            ridden_runtime_id: 0,
+            tick: this.tickCounter,
+          });
+          this.packetsSent++;
+        } catch {
+          // ignore transient serialization errors on disconnect
+        }
+      } else {
+        let flags = 0n;
+        if (this.movement.forward) flags |= INPUT_FLAG_UP;
+        if (this.movement.backward) flags |= INPUT_FLAG_DOWN;
+        if (this.movement.left) flags |= INPUT_FLAG_LEFT;
+        if (this.movement.right) flags |= INPUT_FLAG_RIGHT;
+        if (this.movement.jump) flags |= INPUT_FLAG_JUMPING;
+        if (this.movement.sneak) flags |= INPUT_FLAG_SNEAKING;
+        if (this.movement.sprint) flags |= INPUT_FLAG_SPRINTING;
+
+        try {
+          this.client.queue('player_auth_input', {
+            pitch: this.pitch,
+            yaw: this.yaw,
+            position: this.position,
+            move_vector: { x: moveX, z: moveZ },
+            head_yaw: this.yaw,
+            input_data: flags,
+            input_mode: 'mouse',
+            play_mode: 'screen',
+            interaction_model: 'touch',
+            tick: this.tickCounter,
+            delta: { x: 0, y: 0, z: 0 },
+          });
+          this.packetsSent++;
+        } catch {
+          // Older/newer protocol versions may require additional fields; do not crash loop.
+        }
+      }
+
+      if (this.tickCounter % 20n === 0n) {
+        this.emit('packetStats', { received: this.packetsReceived, sent: this.packetsSent });
+      }
+    }, 50);
+    this.tickTimer.unref?.();
+  }
+
+  private stopTickLoop(): void {
+    if (this.tickTimer) {
+      clearInterval(this.tickTimer);
+      this.tickTimer = null;
+    }
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private async cleanupClient(): Promise<void> {
+    this.stopTickLoop();
+    const existing = this.client;
+    this.client = null;
+    if (existing) {
+      try {
+        existing.disconnect();
+      } catch {
+        try {
+          existing.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  async disconnect(reason = 'Disconnected by user'): Promise<void> {
+    this.manualDisconnect = true;
+    this.clearReconnectTimer();
+    await this.cleanupClient();
+    this.transition('DISCONNECTED', {
+      spawnConfirmed: false,
+      connectedSince: null,
+      reconnectAttempt: 0,
+      error: null,
+    });
+    this.emit('disconnect', { reason, expected: true });
+  }
+
+  async sendChat(message: string): Promise<void> {
+    if (!this.client || this.status.state !== 'CONNECTED') {
+      throw new BlockmateError('CONNECTION_LOST', 'Cannot send chat while disconnected');
+    }
+    const clean = message.trim().slice(0, 256);
+    if (!clean) return;
+    this.client.queue('text', {
+      type: 'chat',
+      needs_translation: false,
+      source_name: this.status.target?.username ?? this.authManager.getState().profile?.gamertag ?? 'BlockmateBot',
+      message: clean,
+      xuid: this.authManager.getState().profile?.xuid ?? '',
+      platform_chat_id: '',
+      filtered_message: '',
+    });
+    this.packetsSent++;
+  }
+
+  setMovement(input: MovementInput): void {
+    this.movement = { ...this.movement, ...input };
+    if (input.yaw !== undefined) this.yaw = input.yaw;
+    if (input.pitch !== undefined) this.pitch = input.pitch;
+  }
+
+  setPosition(pos: Vec3, yaw: number, pitch: number, onGround = true): void {
+    this.position = { ...pos };
+    this.yaw = yaw;
+    this.pitch = pitch;
+    this.onGround = onGround;
+    this.emit('position', { position: { ...this.position }, yaw, pitch, onGround });
+  }
+
+  lookAt(target: Vec3): void {
+    const angles = computeLookAngles(this.position, target);
+    this.yaw = angles.yaw;
+    this.pitch = angles.pitch;
+  }
+
+  stopMovement(): void {
+    this.movement = { yaw: this.yaw, pitch: this.pitch };
+  }
+
+  async swingArm(): Promise<void> {
+    if (!this.client || this.status.state !== 'CONNECTED') return;
+    try {
+      this.client.queue('animate', {
+        action_id: 'swing_arm',
+        runtime_entity_id: BigInt(this.runtimeEntityId || '0'),
+      });
+      this.packetsSent++;
+    } catch {
+      // ignore if protocol version uses different field
+    }
+  }
+
+  async attackEntity(runtimeId: string): Promise<boolean> {
+    if (!this.client || this.status.state !== 'CONNECTED') return false;
+    const entity = this.entities.get(runtimeId) ?? this.players.get(runtimeId);
+    if (entity) this.lookAt(entity.position);
+    await this.swingArm();
+    try {
+      this.client.queue('inventory_transaction', {
+        transaction: {
+          legacy: { legacy_request_id: 0 },
+          transaction_type: 'item_use_on_entity',
+          actions: [],
+          transaction_data: {
+            entity_runtime_id: BigInt(runtimeId),
+            action_type: 'attack',
+            hotbar_slot: this.selectedSlot,
+            held_item: { network_id: 0 },
+            player_pos: this.position,
+            click_pos: entity?.position ?? this.position,
+          },
+        },
+      });
+      this.packetsSent++;
+      return true;
+    } catch (err) {
+      this.logger?.warn('attackEntity packet failed', {
+        runtimeId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
+
+  async breakBlock(pos: Vec3, face = 1): Promise<boolean> {
+    if (!this.client || this.status.state !== 'CONNECTED') return false;
+    this.lookAt(pos);
+    try {
+      this.client.queue('player_action', {
+        runtime_entity_id: BigInt(this.runtimeEntityId || '0'),
+        action: 'start_break',
+        position: { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
+        result_position: { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
+        face,
+      });
+      await this.swingArm();
+      this.packetsSent++;
+      return true;
+    } catch (err) {
+      this.logger?.warn('breakBlock packet failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
+
+  async placeBlock(pos: Vec3, face = 1): Promise<boolean> {
+    if (!this.client || this.status.state !== 'CONNECTED') return false;
+    this.lookAt(pos);
+    try {
+      this.client.queue('inventory_transaction', {
+        transaction: {
+          legacy: { legacy_request_id: 0 },
+          transaction_type: 'item_use',
+          actions: [],
+          transaction_data: {
+            action_type: 'click_block',
+            trigger_type: 'player_input',
+            block_position: { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
+            face,
+            hotbar_slot: this.selectedSlot,
+            held_item: { network_id: 0 },
+            player_pos: this.position,
+            click_pos: { x: 0.5, y: 0.5, z: 0.5 },
+            block_runtime_id: 0,
+            client_prediction: 'success',
+          },
+        },
+      });
+      this.packetsSent++;
+      return true;
+    } catch (err) {
+      this.logger?.warn('placeBlock packet failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
+
+  async interactBlock(pos: Vec3, face = 1): Promise<boolean> {
+    return this.placeBlock(pos, face);
+  }
+
+  async selectHotbarSlot(slot: number): Promise<boolean> {
+    if (!this.client || this.status.state !== 'CONNECTED') return false;
+    if (slot < 0 || slot > 8) return false;
+    this.selectedSlot = slot;
+    try {
+      this.client.queue('mob_equipment', {
+        runtime_entity_id: BigInt(this.runtimeEntityId || '0'),
+        item: { network_id: 0 },
+        slot,
+        selected_slot: slot,
+        window_id: 'inventory',
+      });
+      this.packetsSent++;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}

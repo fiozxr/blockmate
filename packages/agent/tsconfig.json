@@ -1,0 +1,49 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "./src",
+    "outDir": "./dist",
+    "composite": true
+  },
+  "include": [
+    "src/**/*"
+  ],
+  "references": [
+    {
+      "path": "../shared-types"
+    },
+    {
+      "path": "../logging"
+    },
+    {
+      "path": "../core"
+    },
+    {
+      "path": "../minecraft"
+    },
+    {
+      "path": "../perception"
+    },
+    {
+      "path": "../memory"
+    },
+    {
+      "path": "../navigation"
+    },
+    {
+      "path": "../skills"
+    },
+    {
+      "path": "../planner"
+    },
+    {
+      "path": "../conversation"
+    },
+    {
+      "path": "../ai-core"
+    },
+    {
+      "path": "../ai-providers"
+    }
+  ]
+}

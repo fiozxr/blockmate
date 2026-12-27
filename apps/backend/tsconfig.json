@@ -1,0 +1,64 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "./src",
+    "outDir": "./dist",
+    "composite": true
+  },
+  "include": [
+    "src/**/*"
+  ],
+  "references": [
+    {
+      "path": "../../packages/shared-types"
+    },
+    {
+      "path": "../../packages/logging"
+    },
+    {
+      "path": "../../packages/storage"
+    },
+    {
+      "path": "../../packages/core"
+    },
+    {
+      "path": "../../packages/authentication"
+    },
+    {
+      "path": "../../packages/discovery"
+    },
+    {
+      "path": "../../packages/minecraft"
+    },
+    {
+      "path": "../../packages/bedrock-protocol"
+    },
+    {
+      "path": "../../packages/ai-core"
+    },
+    {
+      "path": "../../packages/ai-providers"
+    },
+    {
+      "path": "../../packages/memory"
+    },
+    {
+      "path": "../../packages/perception"
+    },
+    {
+      "path": "../../packages/navigation"
+    },
+    {
+      "path": "../../packages/skills"
+    },
+    {
+      "path": "../../packages/planner"
+    },
+    {
+      "path": "../../packages/conversation"
+    },
+    {
+      "path": "../../packages/agent"
+    }
+  ]
+}

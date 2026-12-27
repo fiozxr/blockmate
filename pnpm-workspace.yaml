@@ -1,0 +1,8 @@
+packages:
+  - 'apps/*'
+  - 'packages/*'
+
+blockExoticSubdeps: false
+allowBuilds:
+  esbuild: true
+  raknet-native: true
