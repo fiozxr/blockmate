@@ -686,6 +686,44 @@ export function createDefaultSkillRegistry(): SkillRegistry {
   });
 
   reg.register({
+    id: 'remember_location',
+    name: 'Remember Location',
+    description: 'Saves the bot current XYZ position in persistent SQLite memory under a label (e.g. home, base, mine, village).',
+    category: 'perception',
+    supportStatus: 'implemented',
+    timeoutMs: 3000,
+    schema: z.object({
+      label: z.string().min(1).max(48),
+      note: z.string().max(200).optional(),
+    }),
+    jsonSchema: {
+      type: 'object',
+      properties: { label: { type: 'string' }, note: { type: 'string' } },
+      required: ['label'],
+    },
+    async execute(ctx, p) {
+      const snap = ctx.perception.getSnapshot();
+      const label = p.label.trim();
+      ctx.memory.upsert({
+        category: 'world',
+        key: label.toLowerCase().replace(/\s+/g, '_'),
+        title: label,
+        content: p.note?.trim() || `Saved location "${label}" in ${snap.dimension}`,
+        location: snap.position,
+        dimension: snap.dimension,
+        tags: ['location', label.toLowerCase()],
+        importance: 9,
+      });
+      return {
+        success: true,
+        message: `Remembered "${label}" at (${snap.position.x.toFixed(0)}, ${snap.position.y.toFixed(0)}, ${snap.position.z.toFixed(0)}).`,
+        data: { label, position: snap.position, dimension: snap.dimension },
+        verified: true,
+      };
+    },
+  });
+
+  reg.register({
     id: 'interact_with_block',
     name: 'Interact With Block',
     description: 'Right-clicks / uses a block such as a door, lever, or button.',

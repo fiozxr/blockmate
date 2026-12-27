@@ -305,145 +305,25 @@ export class CompanionAgent {
     const cfg = this.configManager.get();
     const intent = classifyFastIntent(clean);
 
-    // Fast deterministic paths (zero LLM overhead, instant response)
+    // Immediate safety interruption: ALWAYS halt physical movement/tasks in 0ms
+    // before calling the LLM so the user can always stop the bot instantly.
     if (intent.kind === 'stop' || intent.kind === 'stay') {
       this.interrupt(intent.kind === 'stay' ? 'Staying in place' : 'Stopped on request');
-      return this.emitAgentChat(
-        intent.kind === 'stay' ? 'Okay, staying right here.' : 'Stopped everything.',
-        { intent: intent.kind },
-      );
     }
 
-    if (intent.kind === 'status') {
-      const conn = this.adapter.getStatus();
-      const task = this.scheduler.getActiveTask();
-      const snap = this.perception.getSnapshot();
-      const msg =
-        conn.state !== 'CONNECTED'
-          ? `Currently ${conn.state}. Ready when you connect me to a world.`
-          : `I'm in ${snap.dimension} at (${snap.position.x.toFixed(0)}, ${snap.position.y.toFixed(0)}, ${snap.position.z.toFixed(0)}), HP ${snap.health}/${snap.maxHealth}, hunger ${snap.hunger}/${snap.maxHunger}. ${task ? `Working on: ${task.title}.` : 'Idle and ready.'}`;
-      return this.emitAgentChat(msg, { intent: 'status' });
-    }
-
-    if (intent.kind === 'remember_location') {
-      const snap = this.perception.getSnapshot();
-      const label = intent.label;
-      this.memory.upsert({
-        category: 'world',
-        key: label.toLowerCase().replace(/\s+/g, '_'),
-        title: label,
-        content: `Saved location "${label}" in ${snap.dimension}`,
-        location: snap.position,
-        dimension: snap.dimension,
-        tags: ['location', label.toLowerCase()],
-        importance: 9,
-      });
-      this.recordActivity('memory', `Saved location "${label}"`, `(${snap.position.x.toFixed(0)}, ${snap.position.y.toFixed(0)}, ${snap.position.z.toFixed(0)})`, 'success');
-      return this.emitAgentChat(
-        `Got it — remembered "${label}" at (${snap.position.x.toFixed(0)}, ${snap.position.y.toFixed(0)}, ${snap.position.z.toFixed(0)}).`,
-        { intent: 'remember_location' },
-      );
-    }
-
-    if (intent.kind === 'go_to_location') {
-      const mem = this.memory.findLocation(intent.label);
-      if (!mem?.location) {
-        return this.emitAgentChat(`I don't have a saved location for "${intent.label}" yet.`, {
-          intent: 'go_to_location',
-        });
-      }
-      if (this.adapter.getStatus().state !== 'CONNECTED') {
-        return this.emitAgentChat(`I know where "${mem.title}" is, but I'm not connected to a world right now.`, {
-          intent: 'go_to_location',
-        });
-      }
-      const task = this.scheduler.enqueue({
-        title: `Navigate to ${mem.title}`,
-        priority: TASK_PRIORITIES.USER_INSTRUCTION,
-        skillId: 'navigate_to',
-        parameters: { locationName: mem.title },
-      });
-      return this.emitAgentChat(`Heading back to ${mem.title}.`, {
-        intent: 'go_to_location',
-        taskId: task.id,
-      });
-    }
-
-    if (intent.kind === 'follow' || intent.kind === 'come_here') {
-      if (this.adapter.getStatus().state !== 'CONNECTED') {
-        return this.emitAgentChat('Connect me to a Bedrock world first and I will follow you!', {
-          intent: intent.kind,
-        });
-      }
-      const targetName = intent.target ?? speakerName ?? (cfg.agent.ownerUsername || undefined);
-      this.followingPlayer = targetName ?? 'nearest player';
-      const task = this.scheduler.enqueue({
-        title: `Follow ${this.followingPlayer}`,
-        priority: TASK_PRIORITIES.USER_INSTRUCTION,
-        skillId: 'follow_player',
-        parameters: { playerName: targetName, distance: cfg.agent.followDistance },
-      });
-      return this.emitAgentChat(`On my way — following ${this.followingPlayer}.`, {
-        intent: intent.kind,
-        taskId: task.id,
-      });
-    }
-
-    if (intent.kind === 'greeting') {
-      const who = speakerName ? ` ${speakerName}` : '';
-      return this.emitAgentChat(
-        `Hey${who}! I'm here and ready. Ask me to follow you, remember a place, check status, or just chat.`,
-        { intent: 'greeting' },
-      );
-    }
-
-    if (intent.kind === 'look_at_me') {
-      if (this.adapter.getStatus().state !== 'CONNECTED') {
-        return this.emitAgentChat('Connect me to a world first and I will look at you!', { intent: 'look_at_me' });
-      }
-      const targetName = speakerName ?? (cfg.agent.ownerUsername || undefined);
-      const task = this.scheduler.enqueue({
-        title: `Look at ${targetName ?? 'player'}`,
-        priority: TASK_PRIORITIES.USER_INSTRUCTION,
-        skillId: 'look_at',
-        parameters: { playerName: targetName },
-      });
-      return this.emitAgentChat('Looking your way!', { intent: 'look_at_me', taskId: task.id });
-    }
-
-    if (intent.kind === 'jump') {
-      if (this.adapter.getStatus().state !== 'CONNECTED') {
-        return this.emitAgentChat('I need to be in a world to jump.', { intent: 'jump' });
-      }
-      const task = this.scheduler.enqueue({
-        title: 'Jump',
-        priority: TASK_PRIORITIES.USER_INSTRUCTION,
-        skillId: 'jump',
-      });
-      return this.emitAgentChat('Jumping!', { intent: 'jump', taskId: task.id });
-    }
-
-    if (intent.kind === 'attack_nearest') {
-      if (this.adapter.getStatus().state !== 'CONNECTED') {
-        return this.emitAgentChat('I need to be connected to defend you.', { intent: 'attack_nearest' });
-      }
-      const task = this.scheduler.enqueue({
-        title: 'Attack nearest hostile',
-        priority: TASK_PRIORITIES.SAFETY,
-        skillId: 'attack_entity',
-        parameters: { nearestHostile: true },
-      });
-      return this.emitAgentChat('Checking for nearby hostiles!', { intent: 'attack_nearest', taskId: task.id });
-    }
-
-    // LLM reasoning path (strictly validated against SkillRegistry)
+    // Primary path: ALWAYS route natural messages to the real active AI / LLM
+    // (Ollama or OpenAI-compatible) so replies come from the actual model.
     const availableSkills = this.skills
       .list(true)
       .map((s) => ({ id: s.id, description: s.description }));
 
+    const speakerContext = speakerName
+      ? `\nCurrent speaker in ${source}: ${speakerName}`
+      : `\nCurrent message source: ${source}`;
+
     const systemPrompt = buildCompanionSystemPrompt({
       personality: cfg.agent.personality,
-      worldSummary: this.perception.summarizeForLLM(),
+      worldSummary: this.perception.summarizeForLLM() + speakerContext,
       memorySummary: cfg.agent.memoryEnabled ? this.memory.buildPromptContext(10) : 'Memory disabled.',
       availableSkills,
       autonomyMode: cfg.agent.autonomy,
@@ -487,24 +367,39 @@ export class CompanionAgent {
         return s !== null && s.supportStatus !== 'unsupported';
       });
 
-      if (validActions.length === 1) {
-        this.scheduler.enqueue({
-          title: `Execute ${validActions[0]!.skillId}`,
-          priority: TASK_PRIORITIES.USER_INSTRUCTION,
-          skillId: validActions[0]!.skillId,
-          parameters: validActions[0]!.params,
-        });
-      } else if (validActions.length > 1) {
-        this.scheduler.createGoal(
-          clean,
-          replyText.slice(0, 80),
-          validActions.map((a) => ({
-            title: `Execute ${a.skillId}`,
+      this.logger?.info('AI brain reply generated', {
+        providerId: response.providerId,
+        model: response.model,
+        latencyMs: response.latencyMs,
+        actionCount: validActions.length,
+        actions: validActions.map((a) => a.skillId),
+      });
+
+      // Avoid re-starting tasks right after an explicit stop/stay command
+      if (intent.kind !== 'stop' && intent.kind !== 'stay') {
+        if (validActions.length === 1) {
+          const act = validActions[0]!;
+          if (act.skillId === 'follow_player') {
+            this.followingPlayer = String(act.params['playerName'] ?? speakerName ?? 'nearest player');
+          }
+          this.scheduler.enqueue({
+            title: `Execute ${act.skillId}`,
             priority: TASK_PRIORITIES.USER_INSTRUCTION,
-            skillId: a.skillId,
-            parameters: a.params,
-          })),
-        );
+            skillId: act.skillId,
+            parameters: act.params,
+          });
+        } else if (validActions.length > 1) {
+          this.scheduler.createGoal(
+            clean,
+            replyText.slice(0, 80),
+            validActions.map((a) => ({
+              title: `Execute ${a.skillId}`,
+              priority: TASK_PRIORITIES.USER_INSTRUCTION,
+              skillId: a.skillId,
+              parameters: a.params,
+            })),
+          );
+        }
       }
 
       return this.emitAgentChat(replyText || "I heard you, but didn't get a clear response.", {
@@ -514,13 +409,129 @@ export class CompanionAgent {
       });
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      this.logger?.warn('AI provider unavailable; degrading gracefully', { error: reason });
+      this.logger?.warn('AI provider unavailable; falling back to offline deterministic handler', { error: reason });
       this.recordActivity('system', 'AI provider unavailable', reason, 'warning');
+      return this.handleOfflineFallback(intent, speakerName, cfg);
+    }
+  }
+
+  /**
+   * Used ONLY when the configured AI provider (Ollama / OpenAI-compatible) is
+   * unreachable, so emergency stops and basic actions still function safely.
+   */
+  private handleOfflineFallback(
+    intent: ReturnType<typeof classifyFastIntent>,
+    speakerName: string | undefined,
+    cfg: AppConfig,
+  ): ChatMessage {
+    if (intent.kind === 'stop' || intent.kind === 'stay') {
       return this.emitAgentChat(
-        `AI provider unavailable right now — check AI Providers in the dashboard. Fast commands like "follow me", "status", "remember this as home", and "stop" still work!`,
-        { fallbackUsed: true },
+        intent.kind === 'stay' ? 'Staying right here.' : 'Stopped everything.',
+        { intent: intent.kind, fallbackUsed: true },
       );
     }
+
+    if (intent.kind === 'status') {
+      const conn = this.adapter.getStatus();
+      const task = this.scheduler.getActiveTask();
+      const snap = this.perception.getSnapshot();
+      const msg =
+        conn.state !== 'CONNECTED'
+          ? `Currently ${conn.state}. Ready when you connect me to a world.`
+          : `I'm in ${snap.dimension} at (${snap.position.x.toFixed(0)}, ${snap.position.y.toFixed(0)}, ${snap.position.z.toFixed(0)}), HP ${snap.health}/${snap.maxHealth}, hunger ${snap.hunger}/${snap.maxHunger}. ${task ? `Working on: ${task.title}.` : 'Idle.'}`;
+      return this.emitAgentChat(msg, { intent: 'status', fallbackUsed: true });
+    }
+
+    if (intent.kind === 'remember_location') {
+      const snap = this.perception.getSnapshot();
+      const label = intent.label;
+      this.memory.upsert({
+        category: 'world',
+        key: label.toLowerCase().replace(/\s+/g, '_'),
+        title: label,
+        content: `Saved location "${label}" in ${snap.dimension}`,
+        location: snap.position,
+        dimension: snap.dimension,
+        tags: ['location', label.toLowerCase()],
+        importance: 9,
+      });
+      return this.emitAgentChat(
+        `Saved "${label}" at (${snap.position.x.toFixed(0)}, ${snap.position.y.toFixed(0)}, ${snap.position.z.toFixed(0)}).`,
+        { intent: 'remember_location', fallbackUsed: true },
+      );
+    }
+
+    if (intent.kind === 'go_to_location') {
+      const mem = this.memory.findLocation(intent.label);
+      if (mem?.location && this.adapter.getStatus().state === 'CONNECTED') {
+        const task = this.scheduler.enqueue({
+          title: `Navigate to ${mem.title}`,
+          priority: TASK_PRIORITIES.USER_INSTRUCTION,
+          skillId: 'navigate_to',
+          parameters: { locationName: mem.title },
+        });
+        return this.emitAgentChat(`Heading to ${mem.title}.`, {
+          intent: 'go_to_location',
+          taskId: task.id,
+          fallbackUsed: true,
+        });
+      }
+    }
+
+    if ((intent.kind === 'follow' || intent.kind === 'come_here') && this.adapter.getStatus().state === 'CONNECTED') {
+      const targetName = intent.target ?? speakerName ?? (cfg.agent.ownerUsername || undefined);
+      this.followingPlayer = targetName ?? 'nearest player';
+      const task = this.scheduler.enqueue({
+        title: `Follow ${this.followingPlayer}`,
+        priority: TASK_PRIORITIES.USER_INSTRUCTION,
+        skillId: 'follow_player',
+        parameters: { playerName: targetName, distance: cfg.agent.followDistance },
+      });
+      return this.emitAgentChat(`Following ${this.followingPlayer}.`, {
+        intent: intent.kind,
+        taskId: task.id,
+        fallbackUsed: true,
+      });
+    }
+
+    if (intent.kind === 'jump' && this.adapter.getStatus().state === 'CONNECTED') {
+      const task = this.scheduler.enqueue({
+        title: 'Jump',
+        priority: TASK_PRIORITIES.USER_INSTRUCTION,
+        skillId: 'jump',
+      });
+      return this.emitAgentChat('Jumping!', { intent: 'jump', taskId: task.id, fallbackUsed: true });
+    }
+
+    if (intent.kind === 'look_at_me' && this.adapter.getStatus().state === 'CONNECTED') {
+      const targetName = speakerName ?? (cfg.agent.ownerUsername || undefined);
+      const task = this.scheduler.enqueue({
+        title: `Look at ${targetName ?? 'player'}`,
+        priority: TASK_PRIORITIES.USER_INSTRUCTION,
+        skillId: 'look_at',
+        parameters: { playerName: targetName },
+      });
+      return this.emitAgentChat('Looking your way!', { intent: 'look_at_me', taskId: task.id, fallbackUsed: true });
+    }
+
+    if (intent.kind === 'attack_nearest' && this.adapter.getStatus().state === 'CONNECTED') {
+      const task = this.scheduler.enqueue({
+        title: 'Attack nearest hostile',
+        priority: TASK_PRIORITIES.SAFETY,
+        skillId: 'attack_entity',
+        parameters: { nearestHostile: true },
+      });
+      return this.emitAgentChat('Attacking nearest hostile!', {
+        intent: 'attack_nearest',
+        taskId: task.id,
+        fallbackUsed: true,
+      });
+    }
+
+    return this.emitAgentChat(
+      'AI provider offline — check AI Providers in the dashboard to enable full LLM chat.',
+      { fallbackUsed: true },
+    );
   }
 
   private emitAgentChat(content: string, metadata?: ChatMessage['metadata']): ChatMessage {

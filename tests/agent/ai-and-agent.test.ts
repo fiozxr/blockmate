@@ -159,8 +159,10 @@ describe('AI Providers & Companion Agent', () => {
     expect(status1.reachable).toBe(true);
     expect(status1.availableModels).toContain('qwen2.5:7b');
 
-    const reply1 = await agent.handleUserMessage('Tell me a quick tip for surviving night one', 'dashboard');
+    const reply1 = await agent.handleUserMessage('hi', 'dashboard');
     expect(reply1.content).toBe('Hello from Ollama!');
+    expect(reply1.metadata?.model).toBe('qwen2.5:7b');
+    expect(reply1.metadata?.fallbackUsed).toBeUndefined();
 
     // Now switch to OpenAI-compatible provider with encrypted API key
     const oaiCfg = providers.createProvider({
@@ -216,7 +218,7 @@ describe('AI Providers & Companion Agent', () => {
 
     const reply = await agent.handleUserMessage('Plan a castle build', 'dashboard');
     expect(reply.metadata?.fallbackUsed).toBe(true);
-    expect(reply.content.toLowerCase()).toContain('unavailable');
+    expect(reply.content.toLowerCase()).toContain('offline');
 
     // Deterministic stop still works immediately
     const stopReply = await agent.handleUserMessage('stop', 'dashboard');
