@@ -36,7 +36,7 @@ const PlannedActionResponseSchema = z.object({
         params: z.record(z.unknown()).default({}),
       }),
     )
-    .max(6)
+    .max(8)
     .default([]),
 });
 

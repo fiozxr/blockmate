@@ -112,7 +112,7 @@ export const BEDROCK_ADAPTER_CAPABILITIES: AdapterCapabilities = {
   breakBlock: true,
   interactBlock: true,
   equipSlot: true,
-  dropItem: false,
+  dropItem: true,
   crafting: false,
   containerAccess: false,
   chunkBlockDecoding: false,
@@ -143,8 +143,12 @@ export interface MinecraftAdapter {
   swingArm(): Promise<void>;
   attackEntity(runtimeId: string): Promise<boolean>;
   breakBlock(pos: Vec3, face?: number): Promise<boolean>;
+  finishBreakBlock?(pos: Vec3, face?: number): Promise<boolean>;
   placeBlock(pos: Vec3, face?: number): Promise<boolean>;
   interactBlock(pos: Vec3, face?: number): Promise<boolean>;
+  interactEntity?(runtimeId: string): Promise<boolean>;
+  useHeldItem?(): Promise<boolean>;
+  dropHeldItem?(count?: number): Promise<boolean>;
   selectHotbarSlot(slot: number): Promise<boolean>;
 }
 
@@ -257,4 +261,52 @@ export function isNonSolidBlockName(name: string): boolean {
 export function isClimbableBlockName(name: string): boolean {
   const n = name.toLowerCase();
   return n.includes('ladder') || n.includes('vine') || n.includes('scaffolding');
+}
+
+const FOOD_KEYWORDS = [
+  'apple', 'bread', 'beef', 'steak', 'porkchop', 'chicken', 'mutton', 'rabbit',
+  'cod', 'salmon', 'carrot', 'potato', 'beetroot', 'melon_slice', 'sweet_berries',
+  'glow_berries', 'cookie', 'pumpkin_pie', 'cake', 'stew', 'soup', 'honey_bottle',
+  'dried_kelp', 'chorus_fruit', 'cooked_',
+];
+
+export function isFoodItemName(name: string): boolean {
+  const n = name.toLowerCase();
+  if (n.includes('poisonous') || n.includes('rotten') || n.includes('spider_eye')) return false;
+  return FOOD_KEYWORDS.some((k) => n.includes(k));
+}
+
+export function isWeaponItemName(name: string): boolean {
+  const n = name.toLowerCase();
+  return n.includes('sword') || n.includes('_axe') || n.includes('trident') || n.includes('mace');
+}
+
+export function isToolItemName(name: string): boolean {
+  const n = name.toLowerCase();
+  return (
+    n.includes('pickaxe') ||
+    n.includes('shovel') ||
+    n.includes('_axe') ||
+    n.includes('hoe') ||
+    n.includes('shears')
+  );
+}
+
+export function isBuildingBlockItemName(name: string): boolean {
+  const n = name.toLowerCase();
+  return (
+    n.includes('planks') ||
+    n.includes('cobblestone') ||
+    n.includes('stone') ||
+    n.includes('dirt') ||
+    n.includes('log') ||
+    n.includes('wood') ||
+    n.includes('brick') ||
+    n.includes('sandstone') ||
+    n.includes('glass') ||
+    n.includes('wool') ||
+    n.includes('deepslate') ||
+    n.includes('terracotta') ||
+    n.includes('concrete')
+  );
 }

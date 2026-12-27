@@ -1,3 +1,6 @@
+import { createRequire } from 'node:module';
+import { readdirSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
 import bedrock, { type Client, type ClientOptions } from 'bedrock-protocol';
 import type {
   ConnectionState,
@@ -100,6 +103,9 @@ export class BedrockClientAdapter implements MinecraftAdapter {
   private packetsSent = 0;
   private startGameSeen = false;
   private spawnSeen = false;
+  private itemNamesByRuntimeId = new Map<number, string>();
+  private blockNamesByStateId = new Map<number, string>();
+  private loadedDataVersion = '';
 
   constructor(options: BedrockClientAdapterOptions) {
     this.authManager = options.authManager;
@@ -319,6 +325,66 @@ export class BedrockClientAdapter implements MinecraftAdapter {
     }
   }
 
+  private loadMinecraftDataForVersion(version: string): void {
+    if (!version || this.loadedDataVersion === version) return;
+    this.loadedDataVersion = version;
+    try {
+      const req = createRequire(import.meta.url);
+      let mcDataFn: ((v: string) => {
+        items?: Record<string, { name?: string }>;
+        blocksByStateId?: Record<string, { name?: string }>;
+      }) | null = null;
+      const pnpmDir = join(process.cwd(), 'node_modules/.pnpm');
+      if (existsSync(pnpmDir)) {
+        const entry = readdirSync(pnpmDir).find((n) => n.startsWith('minecraft-data@'));
+        if (entry) {
+          mcDataFn = req(join(pnpmDir, entry, 'node_modules/minecraft-data'));
+        }
+      }
+      if (!mcDataFn) {
+        mcDataFn = req('minecraft-data');
+      }
+      const data = mcDataFn?.(`bedrock_${version}`);
+      if (!data) return;
+      if (data.items) {
+        for (const [idStr, item] of Object.entries(data.items)) {
+          const id = Number(idStr);
+          if (Number.isFinite(id) && item?.name && !this.itemNamesByRuntimeId.has(id)) {
+            this.itemNamesByRuntimeId.set(id, item.name);
+          }
+        }
+      }
+      if (data.blocksByStateId) {
+        for (const [stateStr, block] of Object.entries(data.blocksByStateId)) {
+          const stateId = Number(stateStr);
+          if (Number.isFinite(stateId) && block?.name) {
+            this.blockNamesByStateId.set(stateId, block.name);
+          }
+        }
+      }
+      this.logger?.info('Loaded Bedrock item/block registry names', {
+        version,
+        items: this.itemNamesByRuntimeId.size,
+        blocks: this.blockNamesByStateId.size,
+      });
+    } catch (err) {
+      this.logger?.debug('Could not load minecraft-data registry names', {
+        version,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private resolveItemName(runtimeId: number): string {
+    return this.itemNamesByRuntimeId.get(runtimeId) ?? `item:${runtimeId}`;
+  }
+
+  private resolveBlockName(runtimeId: number, fallback?: string): string {
+    if (fallback && !fallback.startsWith('block:')) return fallback;
+    const known = this.blockNamesByStateId.get(runtimeId);
+    return known ? (known.includes(':') ? known : `minecraft:${known}`) : (fallback ?? `block:${runtimeId}`);
+  }
+
   private attachPacketHandlers(client: Client, target: ConnectionTarget): void {
     const anyClient = client as unknown as {
       options?: { transport?: ResolvedTransport; version?: string };
@@ -372,13 +438,27 @@ export class BedrockClientAdapter implements MinecraftAdapter {
             ? 'client'
             : 'server';
 
+      const resolvedVersion = anyClient.options?.version ?? this.status.protocolVersion ?? '';
+      if (resolvedVersion) this.loadMinecraftDataForVersion(resolvedVersion);
+
       this.transition('INITIALIZING', {
         movementAuthority,
-        protocolVersion: anyClient.options?.version ?? this.status.protocolVersion,
+        protocolVersion: resolvedVersion || this.status.protocolVersion,
         transport: anyClient.options?.transport ?? this.status.transport,
       });
 
       this.tryFinalizeSpawn();
+    });
+
+    anyClient.on('item_registry', (pkt: unknown) => {
+      const p = pkt as LoosePacket;
+      const items = p['itemstates'] as Array<{ runtime_id?: number; name?: string }> | undefined;
+      if (!Array.isArray(items)) return;
+      for (const it of items) {
+        if (typeof it.runtime_id === 'number' && typeof it.name === 'string') {
+          this.itemNamesByRuntimeId.set(it.runtime_id, it.name.replace(/^minecraft:/, ''));
+        }
+      }
     });
 
     anyClient.on('spawn', () => {
@@ -568,7 +648,8 @@ export class BedrockClientAdapter implements MinecraftAdapter {
       const pos = p['position'] as Vec3 | undefined;
       if (!pos) return;
       const runtimeId = typeof p['block_runtime_id'] === 'number' ? p['block_runtime_id'] : 0;
-      const name = typeof p['block_name'] === 'string' ? p['block_name'] : `block:${runtimeId}`;
+      const rawName = typeof p['block_name'] === 'string' ? p['block_name'] : undefined;
+      const name = this.resolveBlockName(runtimeId, rawName);
       this.emit('blockUpdate', {
         position: { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
         name,
@@ -587,10 +668,11 @@ export class BedrockClientAdapter implements MinecraftAdapter {
       this.inventory.clear();
       items.forEach((it, slot) => {
         if (it && (it.network_id ?? 0) !== 0 && (it.count ?? 0) > 0) {
+          const rid = it.network_id ?? 0;
           this.inventory.set(slot, {
             slot,
-            runtimeId: it.network_id ?? 0,
-            name: `item:${it.network_id}`,
+            runtimeId: rid,
+            name: this.resolveItemName(rid),
             count: it.count ?? 1,
             damage: it.metadata,
           });
@@ -609,10 +691,11 @@ export class BedrockClientAdapter implements MinecraftAdapter {
       if (!item || (item.network_id ?? 0) === 0 || (item.count ?? 0) <= 0) {
         this.inventory.delete(slot);
       } else {
+        const rid = item.network_id ?? 0;
         this.inventory.set(slot, {
           slot,
-          runtimeId: item.network_id ?? 0,
-          name: `item:${item.network_id}`,
+          runtimeId: rid,
+          name: this.resolveItemName(rid),
           count: item.count ?? 1,
           damage: item.metadata,
         });
@@ -1050,14 +1133,161 @@ export class BedrockClientAdapter implements MinecraftAdapter {
     return this.placeBlock(pos, face);
   }
 
+  async finishBreakBlock(pos: Vec3, face = 1): Promise<boolean> {
+    if (!this.client || this.status.state !== 'CONNECTED') return false;
+    const bp = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
+    try {
+      this.client.queue('player_action', {
+        runtime_entity_id: BigInt(this.runtimeEntityId || '0'),
+        action: 'stop_break',
+        position: bp,
+        result_position: bp,
+        face,
+      });
+      this.client.queue('inventory_transaction', {
+        transaction: {
+          legacy: { legacy_request_id: 0 },
+          transaction_type: 'item_use',
+          actions: [],
+          transaction_data: {
+            action_type: 'break_block',
+            trigger_type: 'player_input',
+            block_position: bp,
+            face,
+            hotbar_slot: this.selectedSlot,
+            held_item: { network_id: this.inventory.get(this.selectedSlot)?.runtimeId ?? 0 },
+            player_pos: this.position,
+            click_pos: { x: 0.5, y: 0.5, z: 0.5 },
+            block_runtime_id: 0,
+            client_prediction: 'success',
+          },
+        },
+      });
+      this.packetsSent += 2;
+      return true;
+    } catch (err) {
+      this.logger?.warn('finishBreakBlock packet failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
+
+  async interactEntity(runtimeId: string): Promise<boolean> {
+    if (!this.client || this.status.state !== 'CONNECTED') return false;
+    const entity = this.entities.get(runtimeId) ?? this.players.get(runtimeId);
+    if (entity) this.lookAt(entity.position);
+    try {
+      this.client.queue('inventory_transaction', {
+        transaction: {
+          legacy: { legacy_request_id: 0 },
+          transaction_type: 'item_use_on_entity',
+          actions: [],
+          transaction_data: {
+            entity_runtime_id: BigInt(runtimeId),
+            action_type: 'interact',
+            hotbar_slot: this.selectedSlot,
+            held_item: { network_id: this.inventory.get(this.selectedSlot)?.runtimeId ?? 0 },
+            player_pos: this.position,
+            click_pos: entity?.position ?? this.position,
+          },
+        },
+      });
+      this.packetsSent++;
+      return true;
+    } catch (err) {
+      this.logger?.warn('interactEntity packet failed', {
+        runtimeId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
+
+  async useHeldItem(): Promise<boolean> {
+    if (!this.client || this.status.state !== 'CONNECTED') return false;
+    try {
+      const held = this.inventory.get(this.selectedSlot);
+      this.client.queue('inventory_transaction', {
+        transaction: {
+          legacy: { legacy_request_id: 0 },
+          transaction_type: 'item_use',
+          actions: [],
+          transaction_data: {
+            action_type: 'click_air',
+            trigger_type: 'player_input',
+            block_position: { x: 0, y: 0, z: 0 },
+            face: 255,
+            hotbar_slot: this.selectedSlot,
+            held_item: { network_id: held?.runtimeId ?? 0 },
+            player_pos: this.position,
+            click_pos: { x: 0, y: 0, z: 0 },
+            block_runtime_id: 0,
+            client_prediction: 'success',
+          },
+        },
+      });
+      this.packetsSent++;
+      return true;
+    } catch (err) {
+      this.logger?.warn('useHeldItem packet failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
+
+  async dropHeldItem(count = 1): Promise<boolean> {
+    if (!this.client || this.status.state !== 'CONNECTED') return false;
+    const held = this.inventory.get(this.selectedSlot);
+    if (!held || held.count <= 0) return false;
+    const dropCount = Math.min(Math.max(1, count), held.count);
+    try {
+      this.client.queue('inventory_transaction', {
+        transaction: {
+          legacy: { legacy_request_id: 0 },
+          transaction_type: 'normal',
+          actions: [
+            {
+              source_type: 'world_interaction',
+              flags: 0,
+              inventory_id: undefined,
+              slot: 0,
+              old_item: { network_id: 0 },
+              new_item: { network_id: held.runtimeId, count: dropCount },
+            },
+            {
+              source_type: 'container',
+              inventory_id: 'inventory',
+              slot: this.selectedSlot,
+              old_item: { network_id: held.runtimeId, count: held.count },
+              new_item:
+                held.count - dropCount > 0
+                  ? { network_id: held.runtimeId, count: held.count - dropCount }
+                  : { network_id: 0 },
+            },
+          ],
+        },
+      });
+      this.packetsSent++;
+      return true;
+    } catch (err) {
+      this.logger?.warn('dropHeldItem packet failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
+
   async selectHotbarSlot(slot: number): Promise<boolean> {
     if (!this.client || this.status.state !== 'CONNECTED') return false;
     if (slot < 0 || slot > 8) return false;
     this.selectedSlot = slot;
+    const held = this.inventory.get(slot);
     try {
       this.client.queue('mob_equipment', {
         runtime_entity_id: BigInt(this.runtimeEntityId || '0'),
-        item: { network_id: 0 },
+        item: held ? { network_id: held.runtimeId, count: held.count } : { network_id: 0 },
         slot,
         selected_slot: slot,
         window_id: 'inventory',

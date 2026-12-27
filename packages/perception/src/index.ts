@@ -270,8 +270,11 @@ export class PerceptionStore {
     const players =
       s.nearbyPlayers.length > 0
         ? s.nearbyPlayers
-            .slice(0, 5)
-            .map((p) => `${p.username} (${(p.distance ?? 0).toFixed(1)}m)`)
+            .slice(0, 6)
+            .map(
+              (p) =>
+                `${p.username} (${(p.distance ?? 0).toFixed(1)}m @ ${Math.round(p.position.x)},${Math.round(p.position.y)},${Math.round(p.position.z)})`,
+            )
             .join(', ')
         : 'none';
     const hostiles = s.nearbyEntities.filter((e) => e.isHostile);
@@ -282,21 +285,30 @@ export class PerceptionStore {
             .map((e) => `${e.type.replace('minecraft:', '')} (${(e.distance ?? 0).toFixed(1)}m)`)
             .join(', ')
         : 'none';
+    const passiveAndItems = s.nearbyEntities.filter((e) => !e.isHostile && !e.isPlayer);
+    const otherText =
+      passiveAndItems.length > 0
+        ? passiveAndItems
+            .slice(0, 6)
+            .map((e) => `${e.type.replace('minecraft:', '')} (${(e.distance ?? 0).toFixed(1)}m)`)
+            .join(', ')
+        : 'none';
     const invSummary =
       s.inventory.length > 0
         ? s.inventory
-            .slice(0, 12)
-            .map((i) => `${i.name.replace('minecraft:', '')}x${i.count}`)
+            .slice(0, 18)
+            .map((i) => `[s${i.slot}]${i.name.replace('minecraft:', '')}x${i.count}`)
             .join(', ')
         : 'empty';
 
     return [
       `World: ${s.dimension}, ${s.isNight ? 'night' : 'day'}, mode=${s.gameMode}`,
-      `Bot pos=${pos}, health=${s.health}/${s.maxHealth}, hunger=${s.hunger}/${s.maxHunger}`,
+      `Bot pos=${pos}, health=${s.health}/${s.maxHealth}, hunger=${s.hunger}/${s.maxHunger}, heldSlot=${s.selectedSlot}`,
       `Nearby players: ${players}`,
       `Nearby hostiles: ${hostileText}`,
-      `Inventory (sample): ${invSummary}`,
-      `Tracked blocks in local cache: ${s.trackedBlockCount}`,
+      `Nearby mobs/items: ${otherText}`,
+      `Inventory: ${invSummary}`,
+      `Tracked blocks in cache: ${s.trackedBlockCount}`,
     ].join('\n');
   }
 }
