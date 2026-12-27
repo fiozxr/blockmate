@@ -405,8 +405,9 @@ export class BlockmateServer {
 
     // --- Health & Snapshot ---
     this.app.get('/api/health', (req, res) => {
-      if (req.headers.origin === 'https://fiozxr.github.io') {
-        res.setHeader('Access-Control-Allow-Origin', 'https://fiozxr.github.io');
+      const origin = req.headers.origin;
+      if (origin === 'https://fiozxr.github.io' || origin === 'https://fiozurrahman.root.sx' || origin === 'http://fiozurrahman.root.sx') {
+        res.setHeader('Access-Control-Allow-Origin', origin);
       }
       res.json({ ok: true, name: 'BLOCKMATE', version: '0.1.0', uptimeMs: this.agent.getMetrics().uptimeMs });
     });
