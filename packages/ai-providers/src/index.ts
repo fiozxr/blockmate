@@ -149,8 +149,19 @@ export class OllamaProviderClient implements AIProviderClient {
 
       if (!res.ok) {
         const text = await res.text().catch(() => '');
-        const code = res.status === 404 ? 'AI_MODEL_NOT_FOUND' : 'AI_PROVIDER_UNAVAILABLE';
-        throw new BlockmateError(code, `Ollama HTTP ${res.status}: ${text.slice(0, 200)}`);
+        if (res.status === 404) {
+          let hint = `Run: ollama pull ${model}`;
+          try {
+            const installed = await this.listModels();
+            if (installed.length > 0) {
+              hint = `Installed local models: ${installed.slice(0, 6).join(', ')}. Switch model in AI Providers or run: ollama pull ${model}`;
+            }
+          } catch {
+            // keep default pull hint
+          }
+          throw new BlockmateError('AI_MODEL_NOT_FOUND', `Ollama model "${model}" not found. ${hint}`);
+        }
+        throw new BlockmateError('AI_PROVIDER_UNAVAILABLE', `Ollama HTTP ${res.status}: ${text.slice(0, 200)}`);
       }
 
       if (stream && res.body) {

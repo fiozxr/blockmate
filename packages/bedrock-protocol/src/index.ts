@@ -78,6 +78,7 @@ export class BedrockClientAdapter implements MinecraftAdapter {
   private tickCounter = 0n;
 
   private runtimeEntityId = '0';
+  private activeUsername = 'BlockmateBot';
   private position: Vec3 = { ...DEFAULT_POSITION };
   private yaw = 0;
   private pitch = 0;
@@ -241,6 +242,7 @@ export class BedrockClientAdapter implements MinecraftAdapter {
         ? (target.username || 'BlockmateBot')
         : (authState.profile?.gamertag || target.username || 'BlockmateBot')
     ).trim() || 'BlockmateBot';
+    this.activeUsername = safeUsername;
 
     const opts: ClientOptions = {
       host: cleanHost,
@@ -405,13 +407,31 @@ export class BedrockClientAdapter implements MinecraftAdapter {
     anyClient.on('text', (pkt: unknown) => {
       this.packetsReceived++;
       const p = pkt as LoosePacket;
+      const type = String(p['type'] ?? 'chat');
+      // Only treat real player chat/whisper messages as conversational input;
+      // ignore system, raw, translation, popup, tip, and announcement banners.
+      if (type !== 'chat' && type !== 'whisper') return;
       const message = typeof p['message'] === 'string' ? p['message'] : '';
       if (!message) return;
+      const sourceName = String(p['source_name'] ?? '').trim();
+      const xuid = typeof p['xuid'] === 'string' ? p['xuid'].trim() : undefined;
+
+      // Drop our own echoed chat messages to prevent infinite reply loops / kicks
+      const ownXuid = this.authManager.getState().profile?.xuid?.trim();
+      const ownGamertag = this.authManager.getState().profile?.gamertag?.trim().toLowerCase();
+      if (ownXuid && xuid && xuid === ownXuid) return;
+      if (sourceName) {
+        const lower = sourceName.toLowerCase();
+        if (lower === this.activeUsername.toLowerCase() || (ownGamertag && lower === ownGamertag)) {
+          return;
+        }
+      }
+
       this.emit('chat', {
-        type: String(p['type'] ?? 'chat'),
-        sourceName: String(p['source_name'] ?? ''),
+        type,
+        sourceName,
         message,
-        xuid: typeof p['xuid'] === 'string' ? p['xuid'] : undefined,
+        xuid,
         timestamp: Date.now(),
       });
     });
@@ -756,16 +776,22 @@ export class BedrockClientAdapter implements MinecraftAdapter {
             position: this.position,
             move_vector: { x: moveX, z: moveZ },
             head_yaw: this.yaw,
-            input_data: flags,
+            input_data: { _value: flags },
             input_mode: 'mouse',
             play_mode: 'screen',
             interaction_model: 'touch',
+            interact_rotation: { x: this.pitch, z: this.yaw },
             tick: this.tickCounter,
             delta: { x: 0, y: 0, z: 0 },
+            analogue_move_vector: { x: moveX, z: moveZ },
+            camera_orientation: { x: 0, y: 0, z: 0 },
+            raw_move_vector: { x: moveX, z: moveZ },
           });
           this.packetsSent++;
-        } catch {
-          // Older/newer protocol versions may require additional fields; do not crash loop.
+        } catch (err) {
+          this.logger?.debug('player_auth_input serialization skipped', {
+            error: err instanceof Error ? err.message : String(err),
+          });
         }
       }
 
@@ -824,18 +850,76 @@ export class BedrockClientAdapter implements MinecraftAdapter {
     if (!this.client || this.status.state !== 'CONNECTED') {
       throw new BlockmateError('CONNECTION_LOST', 'Cannot send chat while disconnected');
     }
-    const clean = message.trim().slice(0, 256);
+    // Strip newlines and control characters that cause Bedrock servers to kick the client.
+    const clean = message
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/[\x00-\x1F\x7F]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 230);
     if (!clean) return;
-    this.client.queue('text', {
-      type: 'chat',
-      needs_translation: false,
-      source_name: this.status.target?.username ?? this.authManager.getState().profile?.gamertag ?? 'BlockmateBot',
-      message: clean,
-      xuid: this.authManager.getState().profile?.xuid ?? '',
-      platform_chat_id: '',
-      filtered_message: '',
-    });
-    this.packetsSent++;
+
+    const anyClient = this.client as unknown as {
+      options?: { version?: string; offline?: boolean };
+      versionGreaterThanOrEqualTo?: (v: string) => boolean;
+      write: (name: string, params: Record<string, unknown>) => void;
+    };
+    const isOffline = Boolean(anyClient.options?.offline ?? this.status.target?.offline);
+    const profile = this.authManager.getState().profile;
+    const sourceName = isOffline
+      ? this.activeUsername
+      : (profile?.gamertag || this.activeUsername);
+    const xuid = isOffline ? '' : (profile?.xuid ?? '');
+    const version = anyClient.options?.version ?? this.status.protocolVersion ?? '';
+
+    const hasModernText =
+      typeof anyClient.versionGreaterThanOrEqualTo === 'function'
+        ? anyClient.versionGreaterThanOrEqualTo('1.21.130')
+        : version.startsWith('1.26.') || version === '1.21.130';
+    const isTransitional130 = version === '1.21.130';
+
+    const payload: Record<string, unknown> = hasModernText
+      ? {
+          needs_translation: false,
+          category: 'authored',
+          ...(isTransitional130
+            ? { chat: 'chat', whisper: 'whisper', announcement: 'announcement' }
+            : {}),
+          type: 'chat',
+          source_name: sourceName,
+          message: clean,
+          xuid,
+          platform_chat_id: '',
+          has_filtered_message: false,
+        }
+      : {
+          type: 'chat',
+          needs_translation: false,
+          source_name: sourceName,
+          message: clean,
+          xuid,
+          platform_chat_id: '',
+          filtered_message: '',
+        };
+
+    try {
+      this.client.queue('text', payload);
+      this.packetsSent++;
+      this.logger?.debug('Sent Bedrock chat packet', {
+        version,
+        modernText: hasModernText,
+        sourceName,
+        length: clean.length,
+      });
+    } catch (err) {
+      this.logger?.error('Failed to send Bedrock chat packet', {
+        version,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw new BlockmateError('CONNECTION_FAILED', `Failed to send chat packet: ${err instanceof Error ? err.message : String(err)}`, {
+        cause: err,
+      });
+    }
   }
 
   setMovement(input: MovementInput): void {

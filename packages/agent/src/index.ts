@@ -65,6 +65,7 @@ export class CompanionAgent {
   private unsubscribers: Array<() => void> = [];
   private activities: CompanionActivity[] = [];
   private lastSurvivalAlertAt = 0;
+  private lastInGameChatSentAt = 0;
 
   constructor(
     private readonly db: BlockmateDatabase,
@@ -388,6 +389,28 @@ export class CompanionAgent {
       });
     }
 
+    if (intent.kind === 'greeting') {
+      const who = speakerName ? ` ${speakerName}` : '';
+      return this.emitAgentChat(
+        `Hey${who}! I'm here and ready. Ask me to follow you, remember a place, check status, or just chat.`,
+        { intent: 'greeting' },
+      );
+    }
+
+    if (intent.kind === 'look_at_me') {
+      if (this.adapter.getStatus().state !== 'CONNECTED') {
+        return this.emitAgentChat('Connect me to a world first and I will look at you!', { intent: 'look_at_me' });
+      }
+      const targetName = speakerName ?? (cfg.agent.ownerUsername || undefined);
+      const task = this.scheduler.enqueue({
+        title: `Look at ${targetName ?? 'player'}`,
+        priority: TASK_PRIORITIES.USER_INSTRUCTION,
+        skillId: 'look_at',
+        parameters: { playerName: targetName },
+      });
+      return this.emitAgentChat('Looking your way!', { intent: 'look_at_me', taskId: task.id });
+    }
+
     if (intent.kind === 'jump') {
       if (this.adapter.getStatus().state !== 'CONNECTED') {
         return this.emitAgentChat('I need to be in a world to jump.', { intent: 'jump' });
@@ -494,7 +517,7 @@ export class CompanionAgent {
       this.logger?.warn('AI provider unavailable; degrading gracefully', { error: reason });
       this.recordActivity('system', 'AI provider unavailable', reason, 'warning');
       return this.emitAgentChat(
-        `My AI provider is currently unavailable (${reason}). Deterministic commands like "follow me", "stop", "stay", "status", and "remember this as home" still work.`,
+        `AI provider unavailable right now — check AI Providers in the dashboard. Fast commands like "follow me", "status", "remember this as home", and "stop" still work!`,
         { fallbackUsed: true },
       );
     }
@@ -511,7 +534,24 @@ export class CompanionAgent {
     this.events.onChat?.(msg);
 
     if (this.adapter.getStatus().state === 'CONNECTED') {
-      void this.adapter.sendChat(content).catch(() => undefined);
+      // Rate-limit outbound in-game chat slightly to avoid server anti-spam kicks.
+      const now = Date.now();
+      const waitMs = Math.max(0, 1200 - (now - this.lastInGameChatSentAt));
+      this.lastInGameChatSentAt = now + waitMs;
+      const singleLine = content.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 220);
+      if (singleLine) {
+        const dispatch = () => {
+          if (this.adapter.getStatus().state === 'CONNECTED') {
+            void this.adapter.sendChat(singleLine).catch((err) => {
+              this.logger?.warn('Could not send reply to in-game chat', {
+                error: err instanceof Error ? err.message : String(err),
+              });
+            });
+          }
+        };
+        if (waitMs > 0) setTimeout(dispatch, waitMs).unref?.();
+        else dispatch();
+      }
     }
     return msg;
   }

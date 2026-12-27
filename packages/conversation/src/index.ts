@@ -12,7 +12,9 @@ export type FastIntent =
   | { kind: 'remember_location'; label: string }
   | { kind: 'go_to_location'; label: string }
   | { kind: 'jump' }
+  | { kind: 'look_at_me' }
   | { kind: 'attack_nearest' }
+  | { kind: 'greeting' }
   | { kind: 'llm_needed' };
 
 /**
@@ -57,6 +59,14 @@ export function classifyFastIntent(text: string): FastIntent {
 
   if (/^jump$/.test(norm)) {
     return { kind: 'jump' };
+  }
+
+  if (/^(look at me|face me|turn around)$/.test(norm)) {
+    return { kind: 'look_at_me' };
+  }
+
+  if (/^(hi|hey|hello|yo|sup|heya|hi bot|hey bot|hello bot|hi blockmate|hey blockmate|good morning|good evening)$/.test(norm)) {
+    return { kind: 'greeting' };
   }
 
   const rememberMatch =
