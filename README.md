@@ -40,18 +40,40 @@ BLOCKMATE runs as an independent headless Node.js/TypeScript companion player th
 - **Linux** (primary target), macOS, or Windows where Node.js + `raknet-native` build cleanly.
 - Optional: **Ollama** installed locally for free local AI inference.
 
-## Installation & Quick Start
+## Easy Quick Start (One Command!)
+
+> **New here?** Read the complete beginner walkthrough: **[docs/getting-started.md](docs/getting-started.md)** — covers installing, creating the bot's separate Xbox account, enabling LAN/Multiplayer on Windows/Android/iOS/BDS, joining your world, and talking to the bot.
 
 ```bash
 git clone https://github.com/fiozxr/blockmate.git
 cd blockmate
-cp .env.example .env
-pnpm install
-pnpm build
-pnpm start
+
+# Linux / macOS (auto-setup, doctor check, builds, opens browser):
+./start.sh
+
+# Windows: double-click start.bat (or run it in CMD/PowerShell)
 ```
 
-Open **http://127.0.0.1:4780** in your browser.
+Or run manually with `pnpm`:
+
+```bash
+pnpm bootstrap # creates .env, installs deps, builds, and runs environment check
+pnpm start     # starts BLOCKMATE at http://127.0.0.1:4780
+```
+
+Run a diagnostic check anytime:
+
+```bash
+pnpm check     # checks Node.js, node:sqlite, pnpm, builds, Ollama, and LAN IPv4
+```
+
+### Get the Bot Into Your Minecraft Bedrock World (5 Steps)
+
+1. **Launch BLOCKMATE** (`./start.sh` or `start.bat`) → opens **`http://127.0.0.1:4780`**.
+2. **Sign in the bot's separate Microsoft/Xbox account** on **Overview** → click **Sign in with Microsoft**, open `https://microsoft.com/link`, enter the code. *(Make sure it has an Xbox Gamertag and multiplayer set to **Allow** at `https://account.xbox.com/settings`.)*
+3. *(Optional)* **Configure AI** on **AI Providers** — use free local **Ollama** (`ollama pull qwen2.5:7b`) or any OpenAI-compatible API.
+4. **Open your Minecraft Bedrock world** → **Settings → Multiplayer** → turn ON **Multiplayer Game** and **Visible to LAN Players** *(stay on the same non-guest Wi-Fi; for Bedrock Dedicated Server use its IP & port `19132`)*.
+5. **Connect** on **World Connection** → click **Rescan LAN** (or enter the host IP & port `19132` manually) → click **Connect**. Once the badge shows **`CONNECTED`**, the bot has spawned! Say **`"Hey, follow me!"`** in game chat or the **Companion** tab.
 
 For development with hot-reload:
 
@@ -68,6 +90,7 @@ pnpm test        # Unit, RakNet UDP protocol, AI provider/agent, and backend WS 
 
 ## Documentation
 
+- **[Complete End-User Getting Started Guide](docs/getting-started.md)** ← *Start here!*
 - [Phase 0 Feasibility Report](docs/feasibility.md)
 - [Architecture](docs/architecture.md)
 - [Authentication & Account Requirements](docs/authentication.md)

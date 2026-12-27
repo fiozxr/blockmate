@@ -202,12 +202,12 @@ if (!REDUCED_MOTION) {
   const el = document.getElementById('typed-terminal');
   if (!el) return;
   const lines = [
-    { html: '<span class="c"># 1. Clone &amp; install</span>\n', text: '# 1. Clone & install\n' },
+    { html: '<span class="c"># 1. Clone BLOCKMATE</span>\n' },
     { html: 'git clone https://github.com/fiozxr/blockmate.git\n' },
-    { html: 'cd blockmate &amp;&amp; cp .env.example .env\n' },
-    { html: 'pnpm install\n\n' },
-    { html: '<span class="c"># 2. Build &amp; launch</span>\n' },
-    { html: 'pnpm build &amp;&amp; pnpm start\n\n' },
+    { html: 'cd blockmate\n\n' },
+    { html: '<span class="c"># 2. One-command setup &amp; launch</span>\n' },
+    { html: './start.sh   <span class="c"># Linux / macOS</span>\n' },
+    { html: 'start.bat    <span class="c"># Windows (double-click)</span>\n\n' },
     { html: '<span class="c"># 3. Optional free local AI</span>\n' },
     { html: 'ollama pull qwen2.5:7b\n\n' },
     { html: '<span class="ok">→ BLOCKMATE online at http://127.0.0.1:4780</span>' },

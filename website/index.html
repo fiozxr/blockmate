@@ -300,24 +300,24 @@
                 <span class="terminal-title">blockmate — quick start</span>
                 <span class="live-chip">LIVE</span>
               </div>
-              <pre class="terminal-body"><code id="typed-terminal"><span class="c"># 1. Clone &amp; install</span>
+              <pre class="terminal-body"><code id="typed-terminal"><span class="c"># 1. Clone BLOCKMATE</span>
 git clone https://github.com/fiozxr/blockmate.git
-cd blockmate &amp;&amp; cp .env.example .env
-pnpm install
+cd blockmate
 
-<span class="c"># 2. Build &amp; launch</span>
-pnpm build &amp;&amp; pnpm start
+<span class="c"># 2. One-command setup &amp; launch</span>
+./start.sh   <span class="c"># Linux / macOS</span>
+start.bat    <span class="c"># Windows (double-click)</span>
 
-<span class="c"># 3. Optional free local AI</span>
+<span class="c"># 3. Optional: free local AI</span>
 ollama pull qwen2.5:7b
 
 <span class="ok">→ BLOCKMATE online at http://127.0.0.1:4780</span></code><span class="cursor" aria-hidden="true"></span></pre>
               <button
                 class="copy-all-btn"
                 type="button"
-                data-copy="git clone https://github.com/fiozxr/blockmate.git && cd blockmate && cp .env.example .env && pnpm install && pnpm build && pnpm start"
+                data-copy="git clone https://github.com/fiozxr/blockmate.git && cd blockmate && ./start.sh"
               >
-                Copy full install command
+                Copy one-command launcher
               </button>
             </div>
           </div>
@@ -454,30 +454,30 @@ ollama pull qwen2.5:7b
             <div class="tab-panel" id="tab-run" role="tabpanel">
               <div class="steps-grid">
                 <div class="step spotlight">
-                  <span class="step-num">STEP 01</span>
-                  <h3>Clone &amp; Install</h3>
-                  <p>Configure <code>.env</code> and install workspace dependencies.</p>
+                  <span class="step-num">EASIEST</span>
+                  <h3>One-Command Launcher</h3>
+                  <p>Auto-creates <code>.env</code>, installs deps, builds, checks Ollama, and opens your browser.</p>
                   <div class="cmd-row">
-                    <code>git clone https://github.com/fiozxr/blockmate.git &amp;&amp; cd blockmate &amp;&amp; cp .env.example .env &amp;&amp; pnpm install</code>
-                    <button class="copy-btn" type="button" data-copy="git clone https://github.com/fiozxr/blockmate.git && cd blockmate && cp .env.example .env && pnpm install">Copy</button>
+                    <code>git clone https://github.com/fiozxr/blockmate.git &amp;&amp; cd blockmate &amp;&amp; ./start.sh</code>
+                    <button class="copy-btn" type="button" data-copy="git clone https://github.com/fiozxr/blockmate.git && cd blockmate && ./start.sh">Copy</button>
                   </div>
                 </div>
                 <div class="step spotlight">
-                  <span class="step-num">STEP 02</span>
-                  <h3>Build &amp; Launch</h3>
-                  <p>Serves dashboard &amp; API on <code>http://127.0.0.1:4780</code>.</p>
+                  <span class="step-num">WINDOWS</span>
+                  <h3>Double-Click Launcher</h3>
+                  <p>After cloning, double-click <code>start.bat</code> (or run <code>pnpm bootstrap &amp;&amp; pnpm start</code>).</p>
                   <div class="cmd-row">
-                    <code>pnpm build &amp;&amp; pnpm start</code>
-                    <button class="copy-btn" type="button" data-copy="pnpm build && pnpm start">Copy</button>
+                    <code>start.bat</code>
+                    <button class="copy-btn" type="button" data-copy="start.bat">Copy</button>
                   </div>
                 </div>
                 <div class="step spotlight">
-                  <span class="step-num">STEP 03</span>
-                  <h3>Verify Suite</h3>
-                  <p>Runs strict typecheck, UDP discovery, mock AI, and WS tests.</p>
+                  <span class="step-num">DIAGNOSTICS</span>
+                  <h3>Environment Doctor</h3>
+                  <p>Verify Node.js, <code>node:sqlite</code>, pnpm, builds, Ollama, and LAN IPv4 interfaces.</p>
                   <div class="cmd-row">
-                    <code>pnpm typecheck &amp;&amp; pnpm test</code>
-                    <button class="copy-btn" type="button" data-copy="pnpm typecheck && pnpm test">Copy</button>
+                    <code>pnpm check</code>
+                    <button class="copy-btn" type="button" data-copy="pnpm check">Copy</button>
                   </div>
                 </div>
               </div>
@@ -515,18 +515,18 @@ ollama pull qwen2.5:7b
               <div class="steps-grid">
                 <div class="step spotlight">
                   <span class="step-num">STEP 01</span>
-                  <h3>Dedicated Bot Account</h3>
-                  <p>Create a separate Microsoft/Xbox account with a Gamertag and multiplayer privacy enabled.</p>
+                  <h3>Bot Xbox Account &amp; Privacy</h3>
+                  <p>Use a separate Microsoft account with an Xbox Gamertag. At <code>account.xbox.com/settings</code>, set <strong>Multiplayer</strong> &amp; <strong>Add Friends</strong> to <strong>Allow</strong>.</p>
                 </div>
                 <div class="step spotlight">
                   <span class="step-num">STEP 02</span>
-                  <h3>Device Code Auth</h3>
-                  <p>Click <strong>Sign in with Microsoft</strong>, visit <code>microsoft.com/link</code>, and enter the code.</p>
+                  <h3>Host World Multiplayer ON</h3>
+                  <p>In Minecraft Bedrock: <strong>Pause → Settings → Multiplayer</strong> → turn ON <strong>Multiplayer Game</strong> &amp; <strong>Visible to LAN Players</strong> (same non-guest Wi-Fi).</p>
                 </div>
                 <div class="step spotlight">
                   <span class="step-num">STEP 03</span>
-                  <h3>Select World &amp; Join</h3>
-                  <p>Pick your discovered LAN world (or enter IP &amp; port manually) and click <strong>Connect</strong>.</p>
+                  <h3>Connect &amp; Say Hi</h3>
+                  <p>Sign in via <code>microsoft.com/link</code>, click <strong>Rescan LAN</strong> (or enter host IP + port <code>19132</code>), click <strong>Connect</strong>, then say <em>&ldquo;Hey, follow me!&rdquo;</em></p>
                 </div>
               </div>
             </div>
@@ -573,6 +573,7 @@ ollama pull qwen2.5:7b
           </div>
 
           <div class="docs-grid reveal" style="--delay: 0.12s">
+            <a class="doc-link spotlight" href="https://github.com/fiozxr/blockmate/blob/main/docs/getting-started.md" target="_blank" rel="noopener noreferrer">Player Setup Guide <span>↗</span></a>
             <a class="doc-link spotlight" href="https://github.com/fiozxr/blockmate/blob/main/docs/architecture.md" target="_blank" rel="noopener noreferrer">Architecture <span>↗</span></a>
             <a class="doc-link spotlight" href="https://github.com/fiozxr/blockmate/blob/main/docs/feasibility.md" target="_blank" rel="noopener noreferrer">Feasibility Report <span>↗</span></a>
             <a class="doc-link spotlight" href="https://github.com/fiozxr/blockmate/blob/main/docs/authentication.md" target="_blank" rel="noopener noreferrer">Xbox Auth <span>↗</span></a>

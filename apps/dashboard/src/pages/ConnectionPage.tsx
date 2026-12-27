@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Radar, Plug, Unplug, RefreshCw, Server, Clock } from 'lucide-react';
+import { Radar, Plug, Unplug, RefreshCw, Server, Clock, HelpCircle } from 'lucide-react';
 import type { ConnectionHistoryEntry, ConnectionStatus, DiscoveredServer, TransportType } from '../lib/types';
 import { apiRequest, formatTime } from '../lib/api';
 import { ConnectionBadge } from '../components/StatusBadge';
@@ -123,6 +123,56 @@ export function ConnectionPage({
           <strong>{connection.error.code}:</strong> {connection.error.message}
         </div>
       )}
+
+      {/* Step-by-step World Connection Guide */}
+      <details className="card p-5" open={servers.length === 0 && connection.state === 'DISCONNECTED'}>
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-sm font-semibold">
+          <span className="flex items-center gap-2">
+            <HelpCircle className="h-4 w-4 text-emerald-500" />
+            How to Get the Bot Into Your Minecraft Bedrock World
+          </span>
+          <span className="text-xs font-normal text-zinc-500">Click to expand / collapse</span>
+        </summary>
+        <div className="mt-4 grid gap-3 text-xs text-zinc-600 dark:text-zinc-300 md:grid-cols-3">
+          <div className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+            <div className="font-semibold text-zinc-900 dark:text-zinc-100">Windows / PC / Android / iOS</div>
+            <ol className="mt-2 list-decimal space-y-1 pl-4">
+              <li>Open your world in Minecraft Bedrock.</li>
+              <li>Pause → <strong>Settings → Multiplayer</strong>.</li>
+              <li>Turn ON <strong>Multiplayer Game</strong> &amp; <strong>Visible to LAN Players</strong>.</li>
+              <li>Stay on the same Wi-Fi/LAN as BLOCKMATE and click <strong>Rescan LAN</strong>.</li>
+              <li>Not listed? Enter your device&apos;s IPv4 address &amp; port <code className="font-mono">19132</code> manually below.</li>
+            </ol>
+          </div>
+          <div className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+            <div className="font-semibold text-zinc-900 dark:text-zinc-100">Bedrock Dedicated Server (BDS)</div>
+            <ol className="mt-2 list-decimal space-y-1 pl-4">
+              <li>Enter the server IP/hostname and port (<code className="font-mono">19132</code>).</li>
+              <li>Leave <strong>Version</strong> blank to auto-detect.</li>
+              <li>If <code className="font-mono">online-mode=true</code> (default), sign in with the bot&apos;s separate Xbox account first.</li>
+              <li>If <code className="font-mono">online-mode=false</code> (local test server), check <strong>Offline test server mode</strong>.</li>
+            </ol>
+          </div>
+          <div className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+            <div className="font-semibold text-zinc-900 dark:text-zinc-100">Xbox Privacy &amp; Firewall Tips</div>
+            <ul className="mt-2 list-disc space-y-1 pl-4">
+              <li>The bot account needs an Xbox Gamertag &amp; multiplayer allowed in <strong>Xbox Online Safety</strong>.</li>
+              <li>Allow UDP ports <code className="font-mono">19132</code> (RakNet) &amp; <code className="font-mono">7551</code> (NetherNet) through your firewall.</li>
+              <li>Avoid guest Wi-Fi (client isolation blocks LAN broadcasts).</li>
+              <li>Full walkthrough:{' '}
+                <a
+                  href="https://github.com/fiozxr/blockmate/blob/main/docs/getting-started.md"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-emerald-500 hover:underline"
+                >
+                  getting-started.md ↗
+                </a>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </details>
 
       {/* Discovered Worlds */}
       <div className="card p-5">

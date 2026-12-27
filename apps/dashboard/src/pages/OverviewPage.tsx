@@ -1,4 +1,4 @@
-import { Heart, Drumstick, MapPin, Cpu, HardDrive, Activity, Bot, Globe } from 'lucide-react';
+import { Heart, Drumstick, MapPin, Cpu, HardDrive, Activity, Bot, Globe, CheckCircle2, Circle, ArrowRight } from 'lucide-react';
 import type { DashboardSnapshot } from '../lib/types';
 import { formatDuration } from '../lib/api';
 import { ConnectionBadge } from '../components/StatusBadge';
@@ -76,6 +76,84 @@ export function OverviewPage({
       </div>
 
       <AuthCard auth={auth} />
+
+      {/* Live End-User Setup Checklist */}
+      <div className="card p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold">Quick Setup Checklist — Get BLOCKMATE Into Your World</h3>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              Follow these steps in order. Your original world stays on your device — no server migration needed.
+            </p>
+          </div>
+          <a
+            href="https://github.com/fiozxr/blockmate/blob/main/docs/getting-started.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-xs font-medium text-emerald-500 hover:underline"
+          >
+            Full User Guide ↗
+          </a>
+        </div>
+        <div className="mt-4 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+          {[
+            {
+              done: auth.status === 'authenticated',
+              title: '1. Sign in Bot Account',
+              desc: 'Use a separate Microsoft/Xbox account above (device code).',
+              action: 'Overview',
+              tab: 'overview',
+            },
+            {
+              done: snapshot.providers.some((p) => p.isActive),
+              title: '2. Configure AI (Optional)',
+              desc: 'Run Ollama locally or add an OpenAI-compatible API.',
+              action: 'AI Providers',
+              tab: 'providers',
+            },
+            {
+              done: connection.state === 'CONNECTED',
+              title: '3. Join Your World',
+              desc: 'Enable LAN/Multiplayer in Bedrock, then pick your world.',
+              action: 'World Connection',
+              tab: 'connection',
+            },
+            {
+              done: snapshot.recentChat.length > 0,
+              title: '4. Talk Naturally',
+              desc: 'Say "Hey, follow me!" in Minecraft chat or Companion.',
+              action: 'Companion',
+              tab: 'companion',
+            },
+          ].map((step) => (
+            <button
+              key={step.title}
+              onClick={() => onNavigate(step.tab)}
+              className={`group flex flex-col justify-between rounded-lg border p-3 text-left transition ${
+                step.done
+                  ? 'border-emerald-500/30 bg-emerald-500/5'
+                  : 'border-zinc-200 hover:border-emerald-500/50 dark:border-zinc-800'
+              }`}
+            >
+              <div>
+                <div className="flex items-center gap-2 text-xs font-semibold">
+                  {step.done ? (
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
+                  ) : (
+                    <Circle className="h-4 w-4 shrink-0 text-zinc-400" />
+                  )}
+                  <span>{step.title}</span>
+                </div>
+                <p className="mt-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">{step.desc}</p>
+              </div>
+              <span className="mt-2.5 inline-flex items-center gap-1 text-[11px] font-medium text-emerald-500">
+                Open {step.action}
+                <ArrowRight className="h-3 w-3 transition group-hover:translate-x-0.5" />
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
 
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         {stats.map((s) => {

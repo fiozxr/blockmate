@@ -26,6 +26,7 @@
 ## Documentation
 
 - [README](https://github.com/fiozxr/blockmate/blob/main/README.md)
+- [Getting Started (Step-by-Step Player Guide)](https://github.com/fiozxr/blockmate/blob/main/docs/getting-started.md)
 - [Architecture](https://github.com/fiozxr/blockmate/blob/main/docs/architecture.md)
 - [Phase 0 Feasibility](https://github.com/fiozxr/blockmate/blob/main/docs/feasibility.md)
 - [Authentication](https://github.com/fiozxr/blockmate/blob/main/docs/authentication.md)
