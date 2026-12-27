@@ -1,23 +1,29 @@
-const REDUCED_MOTION = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const REDUCED = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 // ---------------------------------------------------------------------------
-// 1. Live Isometric Wireframe Voxel + Signal-Mesh Motion Graphics Canvas
+// 1. Spatial 3D Isometric Voxel Lattice (touch + mouse reactive, mobile-tuned)
 // ---------------------------------------------------------------------------
-(function initVoxelCanvas() {
-  const canvas = document.getElementById('voxel-canvas');
-  if (!canvas || REDUCED_MOTION) return;
+(function initSpatialVoxels() {
+  const canvas = document.getElementById('voxel-stage');
+  if (!canvas || REDUCED) return;
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
 
   let w = 0;
   let h = 0;
-  let dpr = Math.min(window.devicePixelRatio || 1, 2);
-  let mx = 0;
-  let my = 0;
+  let dpr = 1;
+  let targetX = 0;
+  let targetY = 0;
+  let curX = 0;
+  let curY = 0;
+  let rafId = 0;
+  let active = true;
 
   function resize() {
-    w = window.innerWidth;
-    h = window.innerHeight;
+    const rect = canvas.parentElement.getBoundingClientRect();
+    w = Math.max(1, rect.width);
+    h = Math.max(1, rect.height);
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
     canvas.width = w * dpr;
     canvas.height = h * dpr;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -28,289 +34,350 @@ const REDUCED_MOTION = window.matchMedia('(prefers-reduced-motion: reduce)').mat
   window.addEventListener(
     'pointermove',
     (e) => {
-      mx = (e.clientX / w - 0.5) * 2;
-      my = (e.clientY / h - 0.5) * 2;
+      targetX = (e.clientX / Math.max(1, window.innerWidth) - 0.5) * 0.55;
+      targetY = (e.clientY / Math.max(1, window.innerHeight) - 0.5) * 0.45;
     },
     { passive: true },
   );
 
-  // Unit cube vertices & edges
-  const VERTS = [
-    [-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
-    [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1],
-  ];
-  const EDGES = [
-    [0, 1], [1, 2], [2, 3], [3, 0],
-    [4, 5], [5, 6], [6, 7], [7, 4],
-    [0, 4], [1, 5], [2, 6], [3, 7],
-  ];
+  document.addEventListener('visibilitychange', () => {
+    active = !document.hidden;
+    if (active) rafId = requestAnimationFrame(render);
+  });
 
-  const COUNT = Math.min(18, Math.max(10, Math.floor(window.innerWidth / 90)));
-  const cubes = Array.from({ length: COUNT }, (_, i) => ({
-    x: Math.random() * w,
-    y: Math.random() * h,
-    size: 14 + Math.random() * 24,
-    vx: (Math.random() - 0.5) * 0.22,
-    vy: -0.08 - Math.random() * 0.18,
-    rx: Math.random() * Math.PI * 2,
-    ry: Math.random() * Math.PI * 2,
-    vrx: (Math.random() - 0.5) * 0.008,
-    vry: (Math.random() - 0.5) * 0.01,
-    depth: 0.4 + (i / COUNT) * 0.8,
-    emerald: Math.random() < 0.42,
-  }));
-
-  function project(v, rx, ry, size, cx, cy) {
-    const [x0, y0, z0] = v;
-    const cosY = Math.cos(ry);
-    const sinY = Math.sin(ry);
-    const x1 = x0 * cosY - z0 * sinY;
-    const z1 = x0 * sinY + z0 * cosY;
-
-    const cosX = Math.cos(rx);
-    const sinX = Math.sin(rx);
-    const y2 = y0 * cosX - z1 * sinX;
-    const z2 = y0 * sinX + z1 * cosX;
-
-    const scale = 3.2 / (3.8 + z2);
-    return [cx + x1 * size * scale, cy + y2 * size * scale];
+  // Build compact floating cube cluster
+  const isSmall = window.innerWidth < 768;
+  const grid = isSmall ? 3 : 4;
+  const nodes = [];
+  for (let gx = -grid; gx <= grid; gx++) {
+    for (let gz = -grid; gz <= grid; gz++) {
+      const dist = Math.hypot(gx, gz);
+      if (dist > grid + 0.25) continue;
+      if ((gx + gz) % 2 !== 0 && dist > 2.2) continue;
+      nodes.push({ gx, gz, dist, phase: gx * 0.7 + gz * 0.55 });
+    }
   }
 
-  function frame() {
+  function iso(x, y, z, t) {
+    const yaw = 0.78 + curX * 0.9 + Math.sin(t * 0.22) * 0.14;
+    const pitch = 0.62 + curY * 0.45;
+    const cx = x * Math.cos(yaw) - z * Math.sin(yaw);
+    const cz = x * Math.sin(yaw) + z * Math.cos(yaw);
+    const cy = y * Math.cos(pitch) - cz * Math.sin(pitch);
+    const scale = Math.min(w, h) * (isSmall ? 0.088 : 0.072);
+    return [w * 0.5 + cx * scale, h * 0.53 + cy * scale, cz];
+  }
+
+  function drawCube(x, y, z, s, t, glow) {
+    const verts = [
+      [-s, -s, -s], [s, -s, -s], [s, s, -s], [-s, s, -s],
+      [-s, -s, s], [s, -s, s], [s, s, s], [-s, s, s],
+    ].map(([vx, vy, vz]) => iso(x + vx, y + vy, z + vz, t));
+
+    const alpha = Math.max(0.05, glow);
+    ctx.strokeStyle = glow > 0.36
+      ? `rgba(61, 245, 167, ${(alpha * 0.75).toFixed(3)})`
+      : `rgba(255, 255, 255, ${(alpha * 0.22).toFixed(3)})`;
+    ctx.lineWidth = glow > 0.42 ? 1.15 : 0.75;
+
+    const edges = [
+      [0, 1], [1, 2], [2, 3], [3, 0],
+      [4, 5], [5, 6], [6, 7], [7, 4],
+      [0, 4], [1, 5], [2, 6], [3, 7],
+    ];
+    ctx.beginPath();
+    for (const [a, b] of edges) {
+      ctx.moveTo(verts[a][0], verts[a][1]);
+      ctx.lineTo(verts[b][0], verts[b][1]);
+    }
+    ctx.stroke();
+
+    if (glow > 0.46) {
+      ctx.fillStyle = `rgba(61, 245, 167, ${((glow - 0.42) * 0.14).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.moveTo(verts[0][0], verts[0][1]);
+      ctx.lineTo(verts[1][0], verts[1][1]);
+      ctx.lineTo(verts[5][0], verts[5][1]);
+      ctx.lineTo(verts[4][0], verts[4][1]);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  const start = performance.now();
+  function render(now) {
+    if (!active) return;
+    const t = (now - start) * 0.001;
+    curX += (targetX - curX) * 0.05;
+    curY += (targetY - curY) * 0.05;
+
     ctx.clearRect(0, 0, w, h);
 
-    // Subtle neural / RakNet link lines between nearby voxels
-    for (let i = 0; i < cubes.length; i++) {
-      for (let j = i + 1; j < cubes.length; j++) {
-        const a = cubes[i];
-        const b = cubes[j];
-        const ax = a.x + mx * 22 * a.depth;
-        const ay = a.y + my * 18 * a.depth;
-        const bx = b.x + mx * 22 * b.depth;
-        const by = b.y + my * 18 * b.depth;
-        const dist = Math.hypot(ax - bx, ay - by);
-        if (dist < 220) {
-          const alpha = (1 - dist / 220) * 0.14;
-          ctx.strokeStyle = `rgba(16, 185, 129, ${alpha.toFixed(3)})`;
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(ax, ay);
-          ctx.lineTo(bx, by);
-          ctx.stroke();
-        }
-      }
+    // Paint back-to-front using radial wave
+    const sorted = nodes
+      .map((n) => {
+        const wave = Math.sin(t * 1.4 - n.dist * 0.9 + n.phase * 0.25);
+        const y = wave * 0.42;
+        const glow = Math.max(0.12, 0.56 - n.dist * 0.08 + wave * 0.16);
+        return { n, y, glow, depth: iso(n.gx, y, n.gz, t)[2] };
+      })
+      .sort((a, b) => b.depth - a.depth);
+
+    for (const item of sorted) {
+      drawCube(item.n.gx * 1.32, item.y, item.n.gz * 1.32, 0.36, t, item.glow);
     }
 
-    // Wireframe cubes
-    for (const c of cubes) {
-      c.x += c.vx;
-      c.y += c.vy;
-      c.rx += c.vrx;
-      c.ry += c.vry;
-
-      if (c.y < -60) c.y = h + 60;
-      if (c.x < -60) c.x = w + 60;
-      if (c.x > w + 60) c.x = -60;
-
-      const cx = c.x + mx * 22 * c.depth;
-      const cy = c.y + my * 18 * c.depth;
-      const pts = VERTS.map((v) => project(v, c.rx, c.ry, c.size, cx, cy));
-
-      ctx.strokeStyle = c.emerald
-        ? `rgba(16, 185, 129, ${(0.22 + c.depth * 0.22).toFixed(2)})`
-        : `rgba(161, 161, 170, ${(0.1 + c.depth * 0.1).toFixed(2)})`;
-      ctx.lineWidth = c.emerald ? 1.15 : 0.85;
-      ctx.beginPath();
-      for (const [a, b] of EDGES) {
-        ctx.moveTo(pts[a][0], pts[a][1]);
-        ctx.lineTo(pts[b][0], pts[b][1]);
-      }
-      ctx.stroke();
-    }
-
-    requestAnimationFrame(frame);
+    rafId = requestAnimationFrame(render);
   }
-
-  requestAnimationFrame(frame);
+  rafId = requestAnimationFrame(render);
 })();
 
 // ---------------------------------------------------------------------------
-// 2. Scroll Progress + Sticky Nav Blur
+// 2. Scroll Progress & Header Elevation
 // ---------------------------------------------------------------------------
-const progressBar = document.getElementById('scroll-progress');
-const navbar = document.getElementById('navbar');
+const progressFill = document.getElementById('progress-fill');
+const header = document.getElementById('header');
 window.addEventListener(
   'scroll',
   () => {
     const doc = document.documentElement;
     const pct = (doc.scrollTop / Math.max(1, doc.scrollHeight - doc.clientHeight)) * 100;
-    if (progressBar) progressBar.style.width = `${pct.toFixed(2)}%`;
-    navbar?.classList.toggle('scrolled', doc.scrollTop > 20);
+    if (progressFill) progressFill.style.width = `${pct.toFixed(2)}%`;
+    header?.classList.toggle('scrolled', doc.scrollTop > 24);
   },
   { passive: true },
 );
 
 // ---------------------------------------------------------------------------
-// 3. Scroll Reveal Observer
+// 3. Mobile Drawer Toggle
 // ---------------------------------------------------------------------------
-const revealObs = new IntersectionObserver(
-  (entries) => {
-    for (const entry of entries) {
-      if (entry.isIntersecting) {
-        entry.target.classList.add('visible');
-        revealObs.unobserve(entry.target);
-      }
-    }
-  },
-  { threshold: 0.12, rootMargin: '0px 0px -40px 0px' },
-);
-document.querySelectorAll('.reveal').forEach((el) => revealObs.observe(el));
+const menuToggle = document.getElementById('menu-toggle');
+const mobileDrawer = document.getElementById('mobile-drawer');
 
-// ---------------------------------------------------------------------------
-// 4. Spotlight Cursor Tracking & Magnetic Buttons
-// ---------------------------------------------------------------------------
-document.querySelectorAll('.spotlight').forEach((el) => {
-  el.addEventListener(
-    'pointermove',
-    (e) => {
-      const r = el.getBoundingClientRect();
-      el.style.setProperty('--mx', `${e.clientX - r.left}px`);
-      el.style.setProperty('--my', `${e.clientY - r.top}px`);
-    },
-    { passive: true },
-  );
+function closeDrawer() {
+  menuToggle?.setAttribute('aria-expanded', 'false');
+  if (mobileDrawer) mobileDrawer.hidden = true;
+}
+
+menuToggle?.addEventListener('click', () => {
+  const expanded = menuToggle.getAttribute('aria-expanded') === 'true';
+  menuToggle.setAttribute('aria-expanded', String(!expanded));
+  if (mobileDrawer) mobileDrawer.hidden = expanded;
 });
 
-if (!REDUCED_MOTION) {
-  document.querySelectorAll('.magnetic').forEach((btn) => {
-    btn.addEventListener('pointermove', (e) => {
-      const r = btn.getBoundingClientRect();
-      const x = (e.clientX - (r.left + r.width / 2)) * 0.16;
-      const y = (e.clientY - (r.top + r.height / 2)) * 0.2;
-      btn.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
-    });
-    btn.addEventListener('pointerleave', () => {
-      btn.style.transform = 'translate(0, 0)';
-    });
-  });
-}
+mobileDrawer?.querySelectorAll('a').forEach((a) => a.addEventListener('click', closeDrawer));
 
 // ---------------------------------------------------------------------------
-// 5. Typewriter Quick-Start Terminal
+// 4. Hero OS Launcher Switcher + Copy Buttons
 // ---------------------------------------------------------------------------
-(function typeTerminal() {
-  const el = document.getElementById('typed-terminal');
-  if (!el) return;
-  const lines = [
-    { html: '<span class="c"># 1. Clone BLOCKMATE</span>\n' },
-    { html: 'git clone https://github.com/fiozxr/blockmate.git\n' },
-    { html: 'cd blockmate\n\n' },
-    { html: '<span class="c"># 2. One-command setup &amp; launch</span>\n' },
-    { html: './start.sh   <span class="c"># Linux / macOS</span>\n' },
-    { html: 'start.bat    <span class="c"># Windows (double-click)</span>\n\n' },
-    { html: '<span class="c"># 3. Optional free local AI</span>\n' },
-    { html: 'ollama pull qwen2.5:7b\n\n' },
-    { html: '<span class="ok">→ BLOCKMATE online at http://127.0.0.1:4780</span>' },
-  ];
+const OS_CMDS = {
+  unix: 'git clone https://github.com/fiozxr/blockmate.git && cd blockmate && ./start.sh',
+  win: 'git clone https://github.com/fiozxr/blockmate.git && cd blockmate && start.bat',
+};
 
-  if (REDUCED_MOTION) {
-    el.innerHTML = lines.map((l) => l.html).join('');
-    return;
-  }
-
-  // Static HTML is pre-rendered for SEO; animate only in live browsers.
-  el.innerHTML = '';
-  let idx = 0;
-  function nextLine() {
-    if (idx >= lines.length) return;
-    el.innerHTML += lines[idx].html;
-    idx++;
-    setTimeout(nextLine, idx === 4 || idx === 6 ? 340 : 210);
-  }
-  setTimeout(nextLine, 420);
-})();
-
-// ---------------------------------------------------------------------------
-// 6. Sliding Pill Tabs
-// ---------------------------------------------------------------------------
-const tabs = [...document.querySelectorAll('.tab')];
-const indicator = document.getElementById('tab-indicator');
-
-function positionIndicator(activeBtn) {
-  if (!indicator || !activeBtn) return;
-  indicator.style.width = `${activeBtn.offsetWidth}px`;
-  indicator.style.transform = `translateX(${activeBtn.offsetLeft - 4}px)`;
-}
-
-tabs.forEach((btn) => {
+const heroCmd = document.getElementById('hero-cmd');
+const heroCopy = document.getElementById('hero-copy');
+document.querySelectorAll('.os-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
-    const id = btn.getAttribute('data-tab');
-    tabs.forEach((t) => t.classList.remove('active'));
-    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+    const os = btn.getAttribute('data-os');
+    document.querySelectorAll('.os-btn').forEach((b) => {
+      b.classList.remove('active');
+      b.setAttribute('aria-selected', 'false');
+    });
     btn.classList.add('active');
-    document.getElementById(`tab-${id}`)?.classList.add('active');
-    positionIndicator(btn);
+    btn.setAttribute('aria-selected', 'true');
+    const cmd = OS_CMDS[os] || OS_CMDS.unix;
+    if (heroCmd) heroCmd.textContent = cmd;
+    heroCopy?.setAttribute('data-copy', cmd);
   });
 });
 
-window.addEventListener('resize', () => {
-  positionIndicator(document.querySelector('.tab.active'));
-});
-requestAnimationFrame(() => positionIndicator(document.querySelector('.tab.active')));
-
-// ---------------------------------------------------------------------------
-// 7. Copy Buttons
-// ---------------------------------------------------------------------------
 document.querySelectorAll('[data-copy]').forEach((btn) => {
   btn.addEventListener('click', async () => {
     const text = btn.getAttribute('data-copy') || '';
-    const original = btn.textContent;
+    const orig = btn.textContent;
     try {
       await navigator.clipboard.writeText(text);
       btn.textContent = 'Copied ✓';
     } catch {
-      btn.textContent = 'Copy manually';
+      btn.textContent = 'Select text';
     }
-    setTimeout(() => {
-      btn.textContent = original;
-    }, 1600);
+    setTimeout(() => { btn.textContent = orig; }, 1600);
   });
 });
 
 // ---------------------------------------------------------------------------
-// 8. Live Local Backend Probe
+// 5. Interactive 5-Step Player Walkthrough
 // ---------------------------------------------------------------------------
-(async function probeLocalBackend() {
-  const dot = document.getElementById('status-dot');
-  const text = document.getElementById('status-text');
-  const link = document.getElementById('live-dashboard-link');
+const STEPS = [
+  {
+    state: 'STEP 01 · BOOTSTRAP',
+    badge: 'AUTO',
+    title: 'Run the one-command launcher',
+    text: 'Requires Node.js >= 22.5. The script checks your runtime, installs pnpm if missing, copies .env, builds, runs pnpm check, and opens http://127.0.0.1:4780.',
+    code: `./start.sh        # Linux / macOS
+start.bat         # Windows (double-click)
+pnpm check        # Optional diagnostic anytime`,
+    chip: '● Localhost 127.0.0.1:4780',
+  },
+  {
+    state: 'STEP 02 · AUTHENTICATE',
+    badge: 'OAUTH',
+    title: 'Sign in with a separate Microsoft/Xbox account',
+    text: 'In Overview click "Sign in with Microsoft", open microsoft.com/link, and enter the code. Make sure the bot has a Gamertag and multiplayer set to Allow at account.xbox.com/settings.',
+    code: `1. Create free Microsoft account -> pick Gamertag
+2. account.xbox.com/settings -> Multiplayer: ALLOW
+3. Enter device code at https://microsoft.com/link`,
+    chip: '● Encrypted AES-256-GCM',
+  },
+  {
+    state: 'STEP 03 · AI BRAIN',
+    badge: 'LOCAL / API',
+    title: 'Pick Ollama (free) or an OpenAI-compatible API',
+    text: 'You can even join a world first! For free offline AI install Ollama and pull a model, or add OpenAI, OpenRouter, LM Studio, or vLLM in AI Providers.',
+    code: `ollama pull qwen2.5:7b     # Standard PCs
+ollama pull qwen2.5:3b     # Low-RAM hardware`,
+    chip: '● Zero mandatory subscriptions',
+  },
+  {
+    state: 'STEP 04 · DISCOVER',
+    badge: 'LAN / BDS',
+    title: 'Enable Multiplayer & Visible to LAN',
+    text: 'Windows, Android, or iOS: Pause → Settings → Multiplayer → turn ON Multiplayer Game and Visible to LAN Players on the same non-guest Wi-Fi. Or enter any BDS IP and port 19132 manually.',
+    code: `Host UDP ports:  19132 (RakNet) / 7551 (NetherNet)
+BDS allowlist:   allowlist add "<BotGamertag>"`,
+    chip: '● RakNet + NetherNet ready',
+  },
+  {
+    state: 'STEP 05 · CONNECTED',
+    badge: 'LIVE',
+    title: 'Watch it spawn & talk naturally',
+    text: 'BLOCKMATE only displays CONNECTED after real spawn confirmation. Look around in Minecraft, then speak in game chat or the Companion tab — no slash commands needed.',
+    code: `"Hey, follow me!"
+"Remember this location as home"
+"Go back to home"
+"Status"  /  "Stay here"  /  "Stop"`,
+    chip: '● Spawn confirmed',
+  },
+];
+
+const stageState = document.getElementById('stage-state');
+const stageBadge = document.getElementById('stage-badge');
+const stageBody = document.getElementById('stage-body');
+
+document.querySelectorAll('.w-step').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const idx = Number(btn.getAttribute('data-step'));
+    const s = STEPS[idx];
+    if (!s) return;
+    document.querySelectorAll('.w-step').forEach((b) => {
+      b.classList.remove('active');
+      b.setAttribute('aria-selected', 'false');
+    });
+    btn.classList.add('active');
+    btn.setAttribute('aria-selected', 'true');
+    if (stageState) stageState.textContent = s.state;
+    if (stageBadge) stageBadge.textContent = s.badge;
+    if (stageBody) {
+      stageBody.style.animation = 'none';
+      void stageBody.offsetWidth;
+      stageBody.style.animation = '';
+      stageBody.innerHTML = `
+        <h3>${s.title}</h3>
+        <p>${s.text}</p>
+        <pre class="stage-code"><code>${s.code.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</code></pre>
+        <div class="stage-foot">
+          <span class="state-chip ok">${s.chip}</span>
+          <a href="https://github.com/fiozxr/blockmate/blob/main/docs/getting-started.md" target="_blank" rel="noopener noreferrer">Full guide ↗</a>
+        </div>`;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. Fast-Path Intent Demo
+// ---------------------------------------------------------------------------
+const DEMOS = {
+  follow: ['"Hey, follow me!"', 'On my way — following nearest player.', 'intent:follow · 0 LLM calls'],
+  home: ['"Remember this location as home"', 'Got it — remembered "home" at (104, 65, -38) in SQLite.', 'intent:remember_location · 0 LLM calls'],
+  status: ['"Status"', "I'm in overworld at (104, 65, -38), HP 20/20, hunger 19/20. Idle and ready.", 'intent:status · 0 LLM calls'],
+  stop: ['"Stop!"', 'Stopped everything.', 'intent:stop · preempted immediately'],
+};
+
+const demoOutput = document.getElementById('demo-output');
+document.querySelectorAll('.chip').forEach((chip) => {
+  chip.addEventListener('click', () => {
+    const key = chip.getAttribute('data-demo');
+    const d = DEMOS[key];
+    if (!d || !demoOutput) return;
+    document.querySelectorAll('.chip').forEach((c) => c.classList.remove('active'));
+    chip.classList.add('active');
+    demoOutput.innerHTML = `
+      <div class="demo-row"><span>YOU</span> ${d[0]}</div>
+      <div class="demo-row bot"><span>BOT</span> ${d[1]} <code>${d[2]}</code></div>`;
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. Smooth FAQ Accordion
+// ---------------------------------------------------------------------------
+document.querySelectorAll('.faq-q').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const item = btn.closest('.faq-item');
+    const open = item?.classList.toggle('open');
+    btn.setAttribute('aria-expanded', String(Boolean(open)));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. Scroll Reveal Observer
+// ---------------------------------------------------------------------------
+const observer = new IntersectionObserver(
+  (entries) => {
+    for (const entry of entries) {
+      if (entry.isIntersecting) {
+        entry.target.classList.add('in');
+        observer.unobserve(entry.target);
+      }
+    }
+  },
+  { threshold: 0.1, rootMargin: '0px 0px -32px 0px' },
+);
+document.querySelectorAll('.reveal').forEach((el) => observer.observe(el));
+
+// ---------------------------------------------------------------------------
+// 9. Live Local Backend Probe
+// ---------------------------------------------------------------------------
+(async function probeLocal() {
+  const dot = document.getElementById('probe-dot');
+  const text = document.getElementById('probe-text');
+  const btn = document.getElementById('live-dash-btn');
   const isLocal = window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
-  const target = isLocal ? `${window.location.origin}/api/health` : 'http://127.0.0.1:4780/api/health';
+  const endpoint = isLocal ? `${window.location.origin}/api/health` : 'http://127.0.0.1:4780/api/health';
   const dashUrl = isLocal ? window.location.origin : 'http://127.0.0.1:4780';
 
   try {
-    const res = await fetch(target, { signal: AbortSignal.timeout(1800) });
+    const res = await fetch(endpoint, { signal: AbortSignal.timeout(1800) });
     if (res.ok) {
       const data = await res.json();
-      if (data && data.ok) {
-        dot?.classList.remove('offline');
+      if (data?.ok) {
         dot?.classList.add('online');
         if (text) text.textContent = `Local BLOCKMATE v${data.version || '0.1.0'} online at 127.0.0.1:4780`;
-        if (link) {
-          link.href = dashUrl;
-          link.hidden = false;
+        if (btn) {
+          btn.href = dashUrl;
+          btn.hidden = false;
         }
         return;
       }
     }
   } catch {
-    // Expected when viewing on GitHub Pages without local backend running
+    // Expected when viewing the public landing page without the local daemon running
   }
-  if (text) text.textContent = 'Start BLOCKMATE locally to link this page directly to your dashboard.';
+  if (text) text.textContent = 'Run ./start.sh or start.bat locally to link straight to your dashboard.';
 })();
 
 // ---------------------------------------------------------------------------
-// 9. Communication Dispatcher (GitHub Issues & Email)
+// 10. Communication Dispatcher (GitHub Issues & Email)
 // ---------------------------------------------------------------------------
 const REPO = 'https://github.com/fiozxr/blockmate';
 const EMAIL = 'fiozurrahman@gmail.com';
@@ -331,7 +398,7 @@ document.getElementById('send-github')?.addEventListener('click', () => {
   if (template) params.set('template', template);
   params.set('title', title);
   if (body) params.set('body', body);
-  window.open(`${REPO}/issues/new?${params.toString()}`, '_blank', 'noreferrer');
+  window.open(`${REPO}/issues/new?${params.toString()}`, '_blank', 'noopener,noreferrer');
 });
 
 document.getElementById('send-email')?.addEventListener('click', () => {
