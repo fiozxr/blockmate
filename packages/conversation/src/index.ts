@@ -183,9 +183,11 @@ export interface CompanionPromptParams {
   availableSkills: Array<{ id: string; description: string; parametersSchema?: Record<string, unknown> }>;
   autonomyMode: string;
   activeTaskTitle?: string;
+  mode?: 'tools' | 'json';
 }
 
 export function buildCompanionSystemPrompt(params: CompanionPromptParams): string {
+  const mode = params.mode ?? 'json';
   const skillList = params.availableSkills
     .map((s) => {
       const props = (s.parametersSchema?.['properties'] ?? {}) as Record<string, { type?: string }>;
@@ -194,6 +196,28 @@ export function buildCompanionSystemPrompt(params: CompanionPromptParams): strin
       return `- ${s.id}${sig}: ${s.description}`;
     })
     .join('\n');
+
+  if (mode === 'tools') {
+    return [
+      `You are BLOCKMATE, an autonomous AI companion player inside Minecraft Bedrock Edition.`,
+      `Personality: ${params.personality}`,
+      `Autonomy mode: ${params.autonomyMode}`,
+      params.activeTaskTitle ? `Current active task: ${params.activeTaskTitle}` : `Current active task: idle`,
+      ``,
+      `RULES (use native tool calls — do NOT wrap replies in JSON):`,
+      `1. Whenever the user asks you to move, follow, jump, wave, look, inspect, remember, gather, mine, place, build, eat, drop, equip, or fight, CALL the matching tool(s) immediately.`,
+      `2. You may call multiple tools in one turn when helpful (e.g. look_at + swing_arm, equip_item + attack_entity).`,
+      `3. Never pretend an action succeeded unless a tool actually executed and returned success.`,
+      `4. Crafting, villager trading, and sleeping in a bed are not supported yet — say so honestly if asked.`,
+      `5. When speaking to the player, reply like a friendly Minecraft teammate: 1 short natural sentence (under 200 chars).`,
+      ``,
+      `World observation:`,
+      params.worldSummary,
+      ``,
+      `Relevant memories:`,
+      params.memorySummary,
+    ].join('\n');
+  }
 
   return [
     `You are BLOCKMATE, an autonomous AI companion player inside Minecraft Bedrock Edition.`,

@@ -150,12 +150,14 @@ export class OllamaProviderClient implements AIProviderClient {
 
       // Automatic graceful fallback: if this Ollama model rejects native `tools` (HTTP 400),
       // retry immediately in JSON mode without `tools` so actions still work via JSON!
+      let consumedErrText = '';
       if (res.status === 400 && sentTools) {
-        const errText = await res.text().catch(() => '');
-        if (/tool|support/i.test(errText)) {
+        consumedErrText = await res.text().catch(() => '');
+        if (/tool|support/i.test(consumedErrText)) {
           this.logger?.warn('Ollama model does not support native tools; retrying in JSON mode', { model });
           delete body['tools'];
           if (request.jsonMode) body['format'] = 'json';
+          consumedErrText = '';
           res = await fetch(`${this.normalizeBaseUrl()}/api/chat`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -166,7 +168,7 @@ export class OllamaProviderClient implements AIProviderClient {
       }
 
       if (!res.ok) {
-        const text = await res.text().catch(() => '');
+        const text = consumedErrText || (await res.text().catch(() => ''));
         if (res.status === 404) {
           let hint = `Run: ollama pull ${model}`;
           try {
@@ -383,12 +385,25 @@ export class OpenAICompatibleProviderClient implements AIProviderClient {
 
     const body: Record<string, unknown> = {
       model,
-      messages: request.messages.map((m) => ({
-        role: m.role,
-        content: m.content,
-        ...(m.name ? { name: m.name } : {}),
-        ...(m.toolCallId ? { tool_call_id: m.toolCallId } : {}),
-      })),
+      messages: request.messages.map((m) => {
+        const msg: Record<string, unknown> = {
+          role: m.role,
+          content: m.toolCalls?.length && !m.content ? null : m.content,
+        };
+        if (m.name) msg['name'] = m.name;
+        if (m.toolCallId) msg['tool_call_id'] = m.toolCallId;
+        if (m.toolCalls && m.toolCalls.length > 0) {
+          msg['tool_calls'] = m.toolCalls.map((tc) => ({
+            id: tc.id,
+            type: 'function',
+            function: {
+              name: tc.name,
+              arguments: JSON.stringify(tc.arguments ?? {}),
+            },
+          }));
+        }
+        return msg;
+      }),
       temperature: request.temperature ?? this.config.temperature,
       top_p: request.topP ?? this.config.topP,
       max_tokens: request.maxTokens ?? this.config.maxOutputTokens,
@@ -409,6 +424,7 @@ export class OpenAICompatibleProviderClient implements AIProviderClient {
           parameters: t.parameters,
         },
       }));
+      body['tool_choice'] = 'auto';
     }
 
     try {
@@ -420,12 +436,18 @@ export class OpenAICompatibleProviderClient implements AIProviderClient {
       });
 
       // Automatic fallback if an OpenAI-compatible gateway/model rejects `tools` or `response_format`
+      let consumedErrText = '';
       if (res.status === 400 && (sentOaiTools || sentFormat)) {
-        const errText = await res.text().catch(() => '');
-        if (/tool|function|response_format|json_object|unsupported/i.test(errText)) {
-          this.logger?.warn('Provider rejected tools/response_format; retrying with prompt-guided JSON', { model });
+        consumedErrText = await res.text().catch(() => '');
+        if (/tool|function|response_format|json_object|unsupported|extra_forbidden|unrecognized/i.test(consumedErrText)) {
+          this.logger?.warn('Provider rejected tools/response_format; retrying without them', {
+            model,
+            reason: consumedErrText.slice(0, 180),
+          });
           delete body['tools'];
+          delete body['tool_choice'];
           delete body['response_format'];
+          consumedErrText = '';
           res = await fetch(this.normalizeEndpoint('/v1/chat/completions'), {
             method: 'POST',
             headers: this.buildHeaders(),
@@ -444,12 +466,29 @@ export class OpenAICompatibleProviderClient implements AIProviderClient {
         throw new BlockmateError('AI_RATE_LIMITED', 'AI provider rate limit exceeded');
       }
       if (!res.ok) {
-        const errText = await res.text().catch(() => '');
+        const errText = consumedErrText || (await res.text().catch(() => ''));
         throw new BlockmateError(
           res.status === 404 ? 'AI_MODEL_NOT_FOUND' : 'AI_PROVIDER_UNAVAILABLE',
-          `OpenAI-compatible API HTTP ${res.status}: ${errText.slice(0, 200)}`,
+          `OpenAI-compatible API HTTP ${res.status}: ${errText.slice(0, 260)}`,
         );
       }
+
+      const parseToolArgs = (raw: unknown): Record<string, unknown> => {
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          return raw as Record<string, unknown>;
+        }
+        if (typeof raw === 'string' && raw.trim().length > 0) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              return parsed as Record<string, unknown>;
+            }
+          } catch {
+            // fall through
+          }
+        }
+        return {};
+      };
 
       if (stream && res.body) {
         const reader = res.body.getReader();
@@ -457,6 +496,7 @@ export class OpenAICompatibleProviderClient implements AIProviderClient {
         let buffer = '';
         let content = '';
         let finishReason: string | undefined;
+        const streamCalls = new Map<number, { id: string; name: string; args: string }>();
 
         while (true) {
           const { done, value } = await reader.read();
@@ -472,7 +512,14 @@ export class OpenAICompatibleProviderClient implements AIProviderClient {
             try {
               const chunk = JSON.parse(data) as {
                 choices?: Array<{
-                  delta?: { content?: string };
+                  delta?: {
+                    content?: string;
+                    tool_calls?: Array<{
+                      index?: number;
+                      id?: string;
+                      function?: { name?: string; arguments?: string };
+                    }>;
+                  };
                   finish_reason?: string | null;
                 }>;
               };
@@ -481,6 +528,16 @@ export class OpenAICompatibleProviderClient implements AIProviderClient {
                 content += choice.delta.content;
                 request.onToken?.(choice.delta.content);
               }
+              if (choice?.delta?.tool_calls) {
+                for (const tc of choice.delta.tool_calls) {
+                  const idx = tc.index ?? 0;
+                  const entry = streamCalls.get(idx) ?? { id: tc.id ?? randomUUID(), name: '', args: '' };
+                  if (tc.id) entry.id = tc.id;
+                  if (tc.function?.name) entry.name += tc.function.name;
+                  if (tc.function?.arguments) entry.args += tc.function.arguments;
+                  streamCalls.set(idx, entry);
+                }
+              }
               if (choice?.finish_reason) finishReason = choice.finish_reason;
             } catch {
               this.logger?.debug('Skipped malformed SSE chunk');
@@ -488,11 +545,18 @@ export class OpenAICompatibleProviderClient implements AIProviderClient {
           }
         }
 
+        const toolCalls: ToolCall[] = [];
+        for (const [, tc] of [...streamCalls.entries()].sort((a, b) => a[0] - b[0])) {
+          if (tc.name) {
+            toolCalls.push({ id: tc.id, name: tc.name, arguments: parseToolArgs(tc.args) });
+          }
+        }
+
         return {
           content,
           model,
           providerId: this.config.id,
-          toolCalls: [],
+          toolCalls,
           promptTokens: 0,
           completionTokens: 0,
           latencyMs: Date.now() - start,
@@ -507,8 +571,9 @@ export class OpenAICompatibleProviderClient implements AIProviderClient {
             content?: string | null;
             tool_calls?: Array<{
               id?: string;
-              function?: { name?: string; arguments?: string };
+              function?: { name?: string; arguments?: string | Record<string, unknown> };
             }>;
+            function_call?: { name?: string; arguments?: string | Record<string, unknown> };
           };
           finish_reason?: string;
         }>;
@@ -519,18 +584,19 @@ export class OpenAICompatibleProviderClient implements AIProviderClient {
       const toolCalls: ToolCall[] = [];
       for (const tc of choice?.message?.tool_calls ?? []) {
         if (tc.function?.name) {
-          let parsedArgs: Record<string, unknown> = {};
-          try {
-            parsedArgs = tc.function.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {};
-          } catch {
-            parsedArgs = {};
-          }
           toolCalls.push({
             id: tc.id ?? randomUUID(),
             name: tc.function.name,
-            arguments: parsedArgs,
+            arguments: parseToolArgs(tc.function.arguments),
           });
         }
+      }
+      if (toolCalls.length === 0 && choice?.message?.function_call?.name) {
+        toolCalls.push({
+          id: randomUUID(),
+          name: choice.message.function_call.name,
+          arguments: parseToolArgs(choice.message.function_call.arguments),
+        });
       }
 
       return {
@@ -638,11 +704,16 @@ export class AIProviderManager {
   private rowToConfig(row: ProviderRow): AIProviderConfig {
     let capabilities: AIProviderCapabilities = {
       streaming: true,
-      toolCalling: false,
-      structuredOutput: false,
+      toolCalling: true,
+      structuredOutput: true,
     };
     try {
-      capabilities = JSON.parse(row.capabilities_json) as AIProviderCapabilities;
+      const parsed = JSON.parse(row.capabilities_json) as Partial<AIProviderCapabilities>;
+      capabilities = {
+        streaming: parsed.streaming ?? true,
+        toolCalling: parsed.toolCalling ?? true,
+        structuredOutput: parsed.structuredOutput ?? true,
+      };
     } catch {
       // use defaults
     }

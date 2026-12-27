@@ -305,4 +305,127 @@ describe('AI Providers & Companion Agent', () => {
 
     agent.shutdown();
   });
+
+  it('handles OpenAI-compatible empty-content tool_calls, closed-loop query tools, and HTTP 400 error text', async () => {
+    let reqCount = 0;
+    let sawToolChoice = '';
+    let sawToolResultMsg = false;
+    let sawJsonOnlyPrompt = false;
+
+    const oaiServer = await listenJsonServer((url, _headers, body) => {
+      if (url === '/v1/models') return { status: 200, json: { data: [{ id: 'gpt-compat' }] } };
+      reqCount++;
+      const parsed = JSON.parse(body || '{}') as {
+        tool_choice?: string;
+        messages?: Array<{ role: string; content?: string | null; tool_call_id?: string }>;
+      };
+
+      if (reqCount === 1) {
+        sawToolChoice = parsed.tool_choice ?? '';
+        const sys = parsed.messages?.find((m) => m.role === 'system')?.content ?? '';
+        sawJsonOnlyPrompt = sys.includes('ALWAYS respond with valid JSON');
+        // Standard OpenAI tool-call response with content: null
+        return {
+          status: 200,
+          json: {
+            model: 'gpt-compat',
+            choices: [
+              {
+                message: {
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'call_1',
+                      type: 'function',
+                      function: { name: 'recall_locations', arguments: '{}' },
+                    },
+                  ],
+                },
+                finish_reason: 'tool_calls',
+              },
+            ],
+          },
+        };
+      }
+
+      if (reqCount === 2) {
+        sawToolResultMsg = Boolean(
+          parsed.messages?.some((m) => m.role === 'tool' && m.tool_call_id === 'call_1'),
+        );
+        // Follow-up round: model gets real tool output and queues a physical action with empty content
+        return {
+          status: 200,
+          json: {
+            model: 'gpt-compat',
+            choices: [
+              {
+                message: {
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'call_2',
+                      type: 'function',
+                      function: { name: 'remember_location', arguments: JSON.stringify({ label: 'tower' }) },
+                    },
+                  ],
+                },
+                finish_reason: 'tool_calls',
+              },
+            ],
+          },
+        };
+      }
+
+      // Non-tool HTTP 400 error body must NOT be swallowed empty
+      return { status: 400, json: { error: { message: 'bad max_tokens value' } } };
+    });
+    servers.push(oaiServer.server);
+
+    const vault = new SecretVault(dir, db);
+    const configManager = new ConfigManager(db);
+    const providers = new AIProviderManager(db, vault);
+    const memory = new MemoryStore(db);
+    const agent = new CompanionAgent(
+      db,
+      configManager,
+      createFakeAdapter(),
+      new PerceptionStore(),
+      memory,
+      createDefaultSkillRegistry(),
+      new ConversationStore(db),
+      providers,
+    );
+
+    const cfg = providers.createProvider({
+      name: 'OpenAI Tool Loop',
+      type: 'openai-compatible',
+      baseUrl: `${oaiServer.url}/v1`,
+      model: 'gpt-compat',
+      apiKey: 'sk-test-loop',
+      timeoutMs: 5000,
+      temperature: 0.2,
+      topP: 0.9,
+      maxOutputTokens: 256,
+      capabilities: { streaming: false, toolCalling: true, structuredOutput: true },
+    });
+    providers.setActiveProvider(cfg.id);
+
+    const reply = await agent.handleUserMessage('check saved spots and mark this as tower', 'dashboard');
+    await new Promise((r) => setTimeout(r, 120));
+
+    expect(sawToolChoice).toBe('auto');
+    expect(sawJsonOnlyPrompt).toBe(false);
+    expect(sawToolResultMsg).toBe(true);
+    expect(memory.findLocation('tower')).not.toBeNull();
+    expect(reply.content).not.toContain("didn't get a clear response");
+    expect(reply.content.toLowerCase()).toContain('remember location');
+
+    await expect(
+      providers.generateForRole('conversation', {
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    ).rejects.toThrow(/bad max_tokens value/);
+
+    agent.shutdown();
+  });
 });

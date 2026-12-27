@@ -102,6 +102,17 @@ const SKILL_ALIASES: Record<string, string> = {
   interact: 'interact_with_block',
 };
 
+const QUERY_SKILLS = new Set<string>([
+  'inspect_surroundings',
+  'inspect_inventory',
+  'inspect_health',
+  'inspect_player',
+  'find_block',
+  'find_entity',
+  'recall_locations',
+  'organize_inventory',
+]);
+
 export interface AgentEvents {
   onStatus?: (status: CompanionStatus) => void;
   onActivity?: (activity: CompanionActivity) => void;
@@ -375,6 +386,10 @@ export class CompanionAgent {
 
     // Primary path: ALWAYS route natural messages to the real active AI / LLM
     // (Ollama or OpenAI-compatible) so replies come from the actual model.
+    const activeProvider = this.providers.getActiveProvider();
+    const useNativeTools = activeProvider ? activeProvider.capabilities.toolCalling : true;
+    const promptMode: 'tools' | 'json' = useNativeTools ? 'tools' : 'json';
+
     const availableSkills = this.skills
       .list(true)
       .map((s) => ({
@@ -400,95 +415,189 @@ export class CompanionAgent {
       availableSkills,
       autonomyMode: cfg.agent.autonomy,
       activeTaskTitle: this.scheduler.getActiveTask()?.title,
+      mode: promptMode,
     });
 
-    const messages = [
-      { role: 'system' as const, content: systemPrompt },
+    const loopMessages: Array<{
+      role: 'system' | 'user' | 'assistant' | 'tool';
+      content: string;
+      name?: string;
+      toolCallId?: string;
+      toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+    }> = [
+      { role: 'system', content: systemPrompt },
       ...this.conversation.toLLMMessages(cfg.ai.maxHistoryMessages),
     ];
 
+    // Flexibly normalize JSON shapes from models that reply with JSON instead of native tool_calls
+    const normalizeActionItem = (item: unknown): { skillId: string; params: Record<string, unknown> } | null => {
+      if (typeof item === 'string' && item.trim()) {
+        return { skillId: item.trim(), params: {} };
+      }
+      if (!item || typeof item !== 'object') return null;
+      const o = item as Record<string, unknown>;
+      const rawId = o['skillId'] ?? o['skill_id'] ?? o['skill'] ?? o['name'] ?? o['tool'] ?? o['action'];
+      if (typeof rawId !== 'string' || !rawId.trim()) return null;
+      const rawParams = o['params'] ?? o['parameters'] ?? o['args'] ?? o['arguments'];
+      const params =
+        rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams)
+          ? (rawParams as Record<string, unknown>)
+          : {};
+      return { skillId: rawId.trim(), params };
+    };
+
+    const resolveCanonicalSkill = (rawId: string): string | null => {
+      const rawKey = rawId.trim().toLowerCase();
+      const canonicalId = this.skills.get(rawId) ? rawId : (SKILL_ALIASES[rawKey] ?? rawId);
+      const s = this.skills.get(canonicalId);
+      if (s && s.supportStatus !== 'unsupported') return canonicalId;
+      return null;
+    };
+
     try {
-      const response = await this.providers.generateForRole(
-        'conversation',
-        {
-          messages,
-          jsonMode: true,
-          tools: llmTools,
-          timeoutMs: cfg.ai.requestTimeout,
-        },
-        cfg.ai.routing,
-        cfg.ai.tokenBudgetPerRequest,
-      );
-
-      let replyText = response.content.trim();
-      let plannedActions: Array<{ skillId: string; params: Record<string, unknown> }> = [];
-
-      // Flexibly normalize JSON shapes from different local/hosted LLMs
-      // (supports skillId/skill/name/tool, params/parameters/args, actions/action/tool_calls)
-      const normalizeActionItem = (item: unknown): { skillId: string; params: Record<string, unknown> } | null => {
-        if (typeof item === 'string' && item.trim()) {
-          return { skillId: item.trim(), params: {} };
-        }
-        if (!item || typeof item !== 'object') return null;
-        const o = item as Record<string, unknown>;
-        const rawId = o['skillId'] ?? o['skill_id'] ?? o['skill'] ?? o['name'] ?? o['tool'] ?? o['action'];
-        if (typeof rawId !== 'string' || !rawId.trim()) return null;
-        const rawParams = o['params'] ?? o['parameters'] ?? o['args'] ?? o['arguments'];
-        const params =
-          rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams)
-            ? (rawParams as Record<string, unknown>)
-            : {};
-        return { skillId: rawId.trim(), params };
-      };
-
-      try {
-        const json = extractJsonFromText(response.content);
-        const validated = PlannedActionResponseSchema.safeParse(json);
-        if (validated.success) {
-          replyText = validated.data.reply;
-          plannedActions = validated.data.actions;
-        } else if (json && typeof json === 'object') {
-          const obj = json as Record<string, unknown>;
-          if (typeof obj['reply'] === 'string' && obj['reply'].trim()) {
-            replyText = obj['reply'].trim();
-          } else if (typeof obj['message'] === 'string' && obj['message'].trim()) {
-            replyText = obj['message'].trim();
-          }
-          const rawList = obj['actions'] ?? obj['tool_calls'] ?? (obj['action'] ? [obj['action']] : []);
-          if (Array.isArray(rawList)) {
-            plannedActions = rawList
-              .map(normalizeActionItem)
-              .filter((a): a is { skillId: string; params: Record<string, unknown> } => a !== null)
-              .slice(0, 8);
-          }
-        }
-      } catch {
-        // Model replied with plain natural language — keep it honestly with zero actions
-        this.logger?.debug('AI response was plain text; skipping action execution', {
-          preview: response.content.slice(0, 120),
-        });
-      }
-
-      // Also honor native function/tool calls if the provider returned them
-      if (response.toolCalls.length > 0) {
-        const nativeActions = response.toolCalls.map((tc) => ({
-          skillId: tc.name,
-          params: tc.arguments ?? {},
-        }));
-        plannedActions = plannedActions.length > 0 ? plannedActions : nativeActions;
-      }
-
-      // Resolve common LLM aliases and log any dropped/unknown skill names loudly
+      let lastResponse: Awaited<ReturnType<AIProviderManager['generateForRole']>> | null = null;
+      let replyText = '';
       const validActions: Array<{ skillId: string; params: Record<string, unknown> }> = [];
       const droppedActions: string[] = [];
-      for (const a of plannedActions) {
-        const rawKey = a.skillId.trim().toLowerCase();
-        const canonicalId = this.skills.get(a.skillId) ? a.skillId : (SKILL_ALIASES[rawKey] ?? a.skillId);
-        const s = this.skills.get(canonicalId);
-        if (s && s.supportStatus !== 'unsupported') {
-          validActions.push({ skillId: canonicalId, params: a.params });
+      let totalNativeToolCalls = 0;
+
+      // Mindcraft-style closed-loop tool execution: up to 2 rounds so query tools
+      // (inspect_inventory, find_entity, etc.) feed real world results back to the LLM.
+      for (let round = 0; round < 2; round++) {
+        const response = await this.providers.generateForRole(
+          'conversation',
+          {
+            messages: loopMessages,
+            jsonMode: !useNativeTools,
+            tools: useNativeTools ? llmTools : undefined,
+            timeoutMs: cfg.ai.requestTimeout,
+          },
+          cfg.ai.routing,
+          cfg.ai.tokenBudgetPerRequest,
+        );
+        lastResponse = response;
+        totalNativeToolCalls += response.toolCalls.length;
+
+        const roundActions: Array<{ id: string; skillId: string; params: Record<string, unknown>; fromNative: boolean }> = [];
+
+        if (response.toolCalls.length > 0) {
+          this.logger?.info('LLM returned native tool calls', {
+            round: round + 1,
+            model: response.model,
+            calls: response.toolCalls.map((tc) => ({ name: tc.name, args: tc.arguments })),
+          });
+          for (const tc of response.toolCalls) {
+            roundActions.push({ id: tc.id, skillId: tc.name, params: tc.arguments ?? {}, fromNative: true });
+          }
+          if (response.content.trim()) {
+            replyText = response.content.trim();
+          }
         } else {
-          droppedActions.push(a.skillId);
+          // Non-native fallback: parse JSON envelope {"reply": ..., "actions": [...]} if present
+          let parsedJson = false;
+          try {
+            const json = extractJsonFromText(response.content);
+            parsedJson = true;
+            const validated = PlannedActionResponseSchema.safeParse(json);
+            if (validated.success) {
+              replyText = validated.data.reply;
+              for (const a of validated.data.actions) {
+                roundActions.push({ id: randomUUID(), skillId: a.skillId, params: a.params, fromNative: false });
+              }
+            } else if (json && typeof json === 'object') {
+              const obj = json as Record<string, unknown>;
+              if (typeof obj['reply'] === 'string' && obj['reply'].trim()) {
+                replyText = obj['reply'].trim();
+              } else if (typeof obj['message'] === 'string' && obj['message'].trim()) {
+                replyText = obj['message'].trim();
+              }
+              const rawList = obj['actions'] ?? obj['tool_calls'] ?? (obj['action'] ? [obj['action']] : []);
+              if (Array.isArray(rawList)) {
+                for (const item of rawList.slice(0, 8)) {
+                  const norm = normalizeActionItem(item);
+                  if (norm) {
+                    roundActions.push({ id: randomUUID(), skillId: norm.skillId, params: norm.params, fromNative: false });
+                  }
+                }
+              }
+            }
+          } catch {
+            replyText = response.content.trim();
+            if (!useNativeTools) {
+              this.logger?.warn('JSON-mode AI response could not be parsed as actions', {
+                model: response.model,
+                finishReason: response.finishReason,
+                preview: response.content.slice(0, 180),
+              });
+            }
+          }
+          if (!parsedJson && !replyText) {
+            this.logger?.warn('AI returned empty content and zero tool calls', {
+              model: response.model,
+              finishReason: response.finishReason,
+              useNativeTools,
+            });
+          }
+        }
+
+        // Partition into inline read-only queries vs queued physical actions
+        const inlineQueries: Array<{ id: string; skillId: string; params: Record<string, unknown> }> = [];
+        for (const a of roundActions) {
+          const canonical = resolveCanonicalSkill(a.skillId);
+          if (!canonical) {
+            droppedActions.push(a.skillId);
+            continue;
+          }
+          if (a.fromNative && round === 0 && QUERY_SKILLS.has(canonical)) {
+            inlineQueries.push({ id: a.id, skillId: canonical, params: a.params });
+          } else {
+            validActions.push({ skillId: canonical, params: a.params });
+          }
+        }
+
+        if (inlineQueries.length === 0) {
+          break;
+        }
+
+        // Execute inline query skills immediately and feed real results back to the LLM
+        loopMessages.push({
+          role: 'assistant',
+          content: response.content.trim(),
+          toolCalls: response.toolCalls,
+        });
+        for (const q of inlineQueries) {
+          const abort = new AbortController();
+          const res = await this.skills.execute(q.skillId, q.params, {
+            adapter: this.adapter,
+            perception: this.perception,
+            memory: this.memory,
+            pathfinder: this.pathfinder,
+            signal: abort.signal,
+            logger: this.logger,
+          });
+          this.logger?.info('Executed inline query tool', {
+            skillId: q.skillId,
+            success: res.success,
+            summary: res.message.slice(0, 160),
+          });
+          loopMessages.push({
+            role: 'tool',
+            toolCallId: q.id,
+            name: q.skillId,
+            content: res.message,
+          });
+        }
+        // Any remaining tool_calls from round 0 that were queued as physical actions
+        // still need a tool response so OpenAI-compatible APIs accept the follow-up turn.
+        for (const tc of response.toolCalls) {
+          if (!inlineQueries.some((q) => q.id === tc.id)) {
+            loopMessages.push({
+              role: 'tool',
+              toolCallId: tc.id,
+              name: tc.name,
+              content: `Queued action "${tc.name}" for execution.`,
+            });
+          }
         }
       }
 
@@ -497,10 +606,11 @@ export class CompanionAgent {
       }
 
       this.logger?.info('AI brain reply generated', {
-        providerId: response.providerId,
-        model: response.model,
-        latencyMs: response.latencyMs,
-        nativeToolCalls: response.toolCalls.length,
+        providerId: lastResponse?.providerId,
+        model: lastResponse?.model,
+        mode: promptMode,
+        latencyMs: lastResponse?.latencyMs,
+        nativeToolCalls: totalNativeToolCalls,
         actionCount: validActions.length,
         actions: validActions.map((a) => a.skillId),
       });
@@ -521,7 +631,7 @@ export class CompanionAgent {
         } else if (validActions.length > 1) {
           this.scheduler.createGoal(
             clean,
-            replyText.slice(0, 80),
+            (replyText || validActions.map((a) => a.skillId).join(', ')).slice(0, 80),
             validActions.map((a) => ({
               title: `Execute ${a.skillId}`,
               priority: TASK_PRIORITIES.USER_INSTRUCTION,
@@ -532,10 +642,18 @@ export class CompanionAgent {
         }
       }
 
+      // Normal OpenAI/Ollama behavior: tool_calls often come with empty content "".
+      // Give a clean confirmation of what was queued instead of "didn't get a clear response."
+      if (!replyText && validActions.length > 0) {
+        replyText = `On it: ${validActions.map((a) => a.skillId.replace(/_/g, ' ')).join(', ')}.`;
+      } else if (!replyText && droppedActions.length > 0) {
+        replyText = `I tried to use ${droppedActions.join(', ')}, but that skill isn't available.`;
+      }
+
       return this.emitAgentChat(replyText || "I heard you, but didn't get a clear response.", {
-        providerId: response.providerId,
-        model: response.model,
-        latencyMs: response.latencyMs,
+        providerId: lastResponse?.providerId,
+        model: lastResponse?.model,
+        latencyMs: lastResponse?.latencyMs,
       });
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);

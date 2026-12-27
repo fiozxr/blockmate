@@ -10,6 +10,8 @@ export function ProvidersPage({ providers }: { providers: AIProviderConfig[] }) 
   const [model, setModel] = useState('qwen2.5:7b');
   const [apiKey, setApiKey] = useState('');
   const [temperature, setTemperature] = useState(0.4);
+  const [toolCalling, setToolCalling] = useState(true);
+  const [structuredOutput, setStructuredOutput] = useState(true);
   const [testResults, setTestResults] = useState<Record<string, AIProviderStatus>>({});
   const [testingId, setTestingId] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -32,6 +34,7 @@ export function ProvidersPage({ providers }: { providers: AIProviderConfig[] }) 
           model: model.trim(),
           apiKey: apiKey.trim() || undefined,
           temperature,
+          capabilities: { streaming: true, toolCalling, structuredOutput },
         }),
       });
       setName('');
@@ -57,6 +60,26 @@ export function ProvidersPage({ providers }: { providers: AIProviderConfig[] }) 
 
   const remove = async (id: string) => {
     await apiRequest(`/api/providers/${id}`, { method: 'DELETE' });
+  };
+
+  const toggleCapability = async (
+    p: AIProviderConfig,
+    cap: 'toolCalling' | 'structuredOutput',
+  ) => {
+    setErr(null);
+    try {
+      await apiRequest(`/api/providers/${p.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          capabilities: {
+            ...p.capabilities,
+            [cap]: !p.capabilities[cap],
+          },
+        }),
+      });
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
   };
 
   return (
@@ -94,6 +117,30 @@ export function ProvidersPage({ providers }: { providers: AIProviderConfig[] }) 
                   </div>
                   <div className="mt-1 font-mono text-xs text-zinc-500">
                     {p.baseUrl} · model: {p.model} · temp: {p.temperature}
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <button
+                      onClick={() => toggleCapability(p, 'toolCalling')}
+                      className={`rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
+                        p.capabilities.toolCalling
+                          ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-500'
+                          : 'border-amber-500/40 bg-amber-500/10 text-amber-500'
+                      }`}
+                      title="Click to toggle native OpenAI/Ollama tool calling"
+                    >
+                      Tools: {p.capabilities.toolCalling ? 'ON' : 'OFF'}
+                    </button>
+                    <button
+                      onClick={() => toggleCapability(p, 'structuredOutput')}
+                      className={`rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
+                        p.capabilities.structuredOutput
+                          ? 'border-sky-500/40 bg-sky-500/15 text-sky-400'
+                          : 'border-zinc-500/30 bg-zinc-500/10 text-zinc-400'
+                      }`}
+                      title="Click to toggle JSON mode fallback when tools are disabled"
+                    >
+                      JSON: {p.capabilities.structuredOutput ? 'ON' : 'OFF'}
+                    </button>
                   </div>
                   {st && (
                     <div className={`mt-2 text-xs ${st.reachable ? 'text-emerald-500' : 'text-rose-400'}`}>
@@ -177,6 +224,26 @@ export function ProvidersPage({ providers }: { providers: AIProviderConfig[] }) 
               />
             </div>
           )}
+        </div>
+        <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-500">
+          <label className="inline-flex cursor-pointer items-center gap-2">
+            <input
+              type="checkbox"
+              checked={toolCalling}
+              onChange={(e) => setToolCalling(e.target.checked)}
+              className="accent-emerald-500"
+            />
+            Native Tool Calling (recommended for OpenAI-compatible APIs)
+          </label>
+          <label className="inline-flex cursor-pointer items-center gap-2">
+            <input
+              type="checkbox"
+              checked={structuredOutput}
+              onChange={(e) => setStructuredOutput(e.target.checked)}
+              className="accent-emerald-500"
+            />
+            JSON Mode Fallback
+          </label>
         </div>
         {err && <div className="text-xs text-rose-400">{err}</div>}
         <button onClick={add} className="btn-primary">

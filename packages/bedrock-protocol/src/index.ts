@@ -44,6 +44,7 @@ const INPUT_FLAG_DOWN = 1n << 11n;
 const INPUT_FLAG_LEFT = 1n << 12n;
 const INPUT_FLAG_RIGHT = 1n << 13n;
 const INPUT_FLAG_SPRINTING = 1n << 20n;
+const INPUT_FLAG_BLOCK_ACTION = 1n << 35n;
 
 export interface BedrockClientAdapterOptions {
   authManager: AuthManager;
@@ -86,6 +87,14 @@ export class BedrockClientAdapter implements MinecraftAdapter {
   private yaw = 0;
   private pitch = 0;
   private onGround = true;
+  private velocityY = 0;
+  private groundY = DEFAULT_POSITION.y;
+  private serverAuthBlockBreaking = false;
+  private pendingBlockActions: Array<{
+    action: string;
+    position: { x: number; y: number; z: number };
+    face: number;
+  }> = [];
   private dimension = 'overworld';
   private gameMode = 'survival';
   private timeOfDay = 0;
@@ -203,6 +212,11 @@ export class BedrockClientAdapter implements MinecraftAdapter {
     this.entities.clear();
     this.movement = {};
     this.tickCounter = 0n;
+    this.velocityY = 0;
+    this.groundY = DEFAULT_POSITION.y;
+    this.serverAuthBlockBreaking = false;
+    this.pendingBlockActions = [];
+    this.paiErrorLogged = false;
 
     this.transition('SERVER_SELECTED', {
       target: structuredClone(target),
@@ -415,7 +429,17 @@ export class BedrockClientAdapter implements MinecraftAdapter {
       const pos = p['player_position'] as Vec3 | undefined;
       if (pos && typeof pos.x === 'number') {
         this.position = { x: pos.x, y: pos.y, z: pos.z };
+        this.groundY = pos.y;
       }
+
+      if (typeof p['current_tick'] === 'bigint') {
+        this.tickCounter = p['current_tick'];
+      } else if (typeof p['current_tick'] === 'number' && Number.isFinite(p['current_tick'])) {
+        this.tickCounter = BigInt(Math.max(0, Math.floor(p['current_tick'])));
+      }
+      this.serverAuthBlockBreaking = Boolean(p['server_authoritative_block_breaking']);
+      this.velocityY = 0;
+      this.pendingBlockActions = [];
 
       const rot = p['rotation'] as { x?: number; z?: number } | undefined;
       if (rot) {
@@ -446,6 +470,13 @@ export class BedrockClientAdapter implements MinecraftAdapter {
         movementAuthority,
         protocolVersion: resolvedVersion || this.status.protocolVersion,
         transport: anyClient.options?.transport ?? this.status.transport,
+      });
+      this.logger?.info('Synced Bedrock start_game state', {
+        runtimeEntityId: this.runtimeEntityId,
+        currentTick: this.tickCounter.toString(),
+        movementAuthority,
+        serverAuthBlockBreaking: this.serverAuthBlockBreaking,
+        position: this.position,
       });
 
       this.tryFinalizeSpawn();
@@ -581,6 +612,8 @@ export class BedrockClientAdapter implements MinecraftAdapter {
         this.yaw = yaw;
         this.pitch = pitch;
         this.onGround = onGround;
+        this.velocityY = 0;
+        if (onGround) this.groundY = pos.y;
         this.emit('position', { position: { ...this.position }, yaw, pitch, onGround });
         return;
       }
@@ -621,9 +654,15 @@ export class BedrockClientAdapter implements MinecraftAdapter {
       this.packetsReceived++;
       const p = pkt as LoosePacket;
       const pos = p['position'] as Vec3 | undefined;
+      const delta = p['delta'] as Vec3 | undefined;
       if (pos && typeof pos.x === 'number') {
         this.position = { x: pos.x, y: pos.y, z: pos.z };
         this.onGround = Boolean(p['on_ground']);
+        this.velocityY = delta && typeof delta.y === 'number' ? delta.y : 0;
+        if (this.onGround) this.groundY = pos.y;
+        if (typeof p['tick'] === 'bigint' && p['tick'] > this.tickCounter) {
+          this.tickCounter = p['tick'];
+        }
         this.emit('position', { position: { ...this.position }, yaw: this.yaw, pitch: this.pitch, onGround: this.onGround });
       }
     });
@@ -845,6 +884,10 @@ export class BedrockClientAdapter implements MinecraftAdapter {
       if (this.movement.pitch !== undefined) this.pitch = this.movement.pitch;
 
       const prevPos = this.position;
+      let nextX = this.position.x;
+      let nextY = this.position.y;
+      let nextZ = this.position.z;
+
       if (moveZ !== 0 || moveX !== 0) {
         const speed = this.movement.sprint ? 0.28 : this.movement.sneak ? 0.09 : 0.21;
         const rad = (this.yaw * Math.PI) / 180;
@@ -852,20 +895,40 @@ export class BedrockClientAdapter implements MinecraftAdapter {
         const fz = Math.cos(rad);
         const rx = Math.cos(rad);
         const rz = Math.sin(rad);
-        const dy = this.movement.jump && this.onGround ? 0.42 : 0;
-        this.position = {
-          x: this.position.x + (fx * moveZ + rx * moveX) * speed,
-          y: this.position.y + dy,
-          z: this.position.z + (fz * moveZ + rz * moveX) * speed,
-        };
-      } else if (this.movement.jump && this.onGround) {
-        this.position = { x: this.position.x, y: this.position.y + 0.42, z: this.position.z };
+        nextX += (fx * moveZ + rx * moveX) * speed;
+        nextZ += (fz * moveZ + rz * moveX) * speed;
       }
+
+      // Simple client-side jump & gravity arc so server-authoritative Bedrock
+      // receives realistic vertical deltas instead of hovering after a jump.
+      if (this.movement.jump && this.onGround) {
+        this.velocityY = 0.42;
+        this.onGround = false;
+      }
+      if (!this.onGround) {
+        nextY += this.velocityY;
+        this.velocityY = (this.velocityY - 0.08) * 0.98;
+        if (nextY <= this.groundY) {
+          nextY = this.groundY;
+          this.velocityY = 0;
+          this.onGround = true;
+        }
+      }
+
+      this.position = { x: nextX, y: nextY, z: nextZ };
 
       const delta = {
         x: this.position.x - prevPos.x,
         y: this.position.y - prevPos.y,
         z: this.position.z - prevPos.z,
+      };
+
+      const yawRad = (this.yaw * Math.PI) / 180;
+      const pitchRad = (this.pitch * Math.PI) / 180;
+      const cameraOrientation = {
+        x: -Math.cos(pitchRad) * Math.sin(yawRad),
+        y: -Math.sin(pitchRad),
+        z: Math.cos(pitchRad) * Math.cos(yawRad),
       };
 
       if (this.status.movementAuthority === 'client') {
@@ -905,6 +968,8 @@ export class BedrockClientAdapter implements MinecraftAdapter {
               version === '1.26.60' ||
               version === '1.26.70';
 
+        const blockActions = this.pendingBlockActions.length > 0 ? this.pendingBlockActions.splice(0) : undefined;
+
         let inputData: unknown;
         if (usesInputArray) {
           const arr: string[] = [];
@@ -915,6 +980,7 @@ export class BedrockClientAdapter implements MinecraftAdapter {
           if (this.movement.jump) arr.push('jumping', 'jump_current_raw');
           if (this.movement.sneak) arr.push('sneaking', 'sneak_current_raw');
           if (this.movement.sprint) arr.push('sprinting');
+          if (blockActions) arr.push('block_action');
           inputData = arr;
         } else {
           let flags = 0n;
@@ -925,6 +991,7 @@ export class BedrockClientAdapter implements MinecraftAdapter {
           if (this.movement.jump) flags |= INPUT_FLAG_JUMPING;
           if (this.movement.sneak) flags |= INPUT_FLAG_SNEAKING;
           if (this.movement.sprint) flags |= INPUT_FLAG_SPRINTING;
+          if (blockActions) flags |= INPUT_FLAG_BLOCK_ACTION;
           inputData = { _value: flags };
         }
 
@@ -942,8 +1009,9 @@ export class BedrockClientAdapter implements MinecraftAdapter {
             interact_rotation: { x: this.pitch, z: this.yaw },
             tick: this.tickCounter,
             delta,
+            ...(blockActions ? { block_action: blockActions } : {}),
             analogue_move_vector: { x: moveX, z: moveZ },
-            camera_orientation: { x: 0, y: 0, z: 0 },
+            camera_orientation: cameraOrientation,
             raw_move_vector: { x: moveX, z: moveZ },
           });
           this.packetsSent++;
@@ -1110,16 +1178,41 @@ export class BedrockClientAdapter implements MinecraftAdapter {
     this.movement = { yaw: this.yaw, pitch: this.pitch };
   }
 
+  private hasVersionAtLeast(target: string): boolean {
+    const anyClient = this.client as unknown as {
+      options?: { version?: string };
+      versionGreaterThanOrEqualTo?: (v: string) => boolean;
+    };
+    if (typeof anyClient?.versionGreaterThanOrEqualTo === 'function') {
+      return anyClient.versionGreaterThanOrEqualTo(target);
+    }
+    const version = anyClient?.options?.version ?? this.status.protocolVersion ?? '';
+    return version >= target;
+  }
+
+  private getHeldItemPayload(): { network_id: number; count?: number } {
+    const held = this.inventory.get(this.selectedSlot);
+    if (!held || held.count <= 0) return { network_id: 0 };
+    return { network_id: held.runtimeId, count: held.count };
+  }
+
   async swingArm(): Promise<void> {
     if (!this.client || this.status.state !== 'CONNECTED') return;
+    const modernAnimate = this.hasVersionAtLeast('1.21.130');
+    const hasHand = this.hasVersionAtLeast('1.26.70');
     try {
       this.client.queue('animate', {
         action_id: 'swing_arm',
         runtime_entity_id: BigInt(this.runtimeEntityId || '0'),
+        data: 0,
+        ...(modernAnimate ? { has_swing_source: false } : {}),
+        ...(hasHand ? { hand: 'main_hand' } : {}),
       });
       this.packetsSent++;
-    } catch {
-      // ignore if protocol version uses different field
+    } catch (err) {
+      this.logger?.warn('swingArm packet failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
@@ -1138,7 +1231,7 @@ export class BedrockClientAdapter implements MinecraftAdapter {
             entity_runtime_id: BigInt(runtimeId),
             action_type: 'attack',
             hotbar_slot: this.selectedSlot,
-            held_item: { network_id: 0 },
+            held_item: this.getHeldItemPayload(),
             player_pos: this.position,
             click_pos: entity?.position ?? this.position,
           },
@@ -1157,17 +1250,22 @@ export class BedrockClientAdapter implements MinecraftAdapter {
 
   async breakBlock(pos: Vec3, face = 1): Promise<boolean> {
     if (!this.client || this.status.state !== 'CONNECTED') return false;
+    const bp = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
     this.lookAt(pos);
     try {
-      this.client.queue('player_action', {
-        runtime_entity_id: BigInt(this.runtimeEntityId || '0'),
-        action: 'start_break',
-        position: { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
-        result_position: { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
-        face,
-      });
+      if (this.serverAuthBlockBreaking && this.status.movementAuthority !== 'client') {
+        this.pendingBlockActions.push({ action: 'start_break', position: bp, face });
+      } else {
+        this.client.queue('player_action', {
+          runtime_entity_id: BigInt(this.runtimeEntityId || '0'),
+          action: 'start_break',
+          position: bp,
+          result_position: bp,
+          face,
+        });
+        this.packetsSent++;
+      }
       await this.swingArm();
-      this.packetsSent++;
       return true;
     } catch (err) {
       this.logger?.warn('breakBlock packet failed', {
@@ -1180,6 +1278,8 @@ export class BedrockClientAdapter implements MinecraftAdapter {
   async placeBlock(pos: Vec3, face = 1): Promise<boolean> {
     if (!this.client || this.status.state !== 'CONNECTED') return false;
     this.lookAt(pos);
+    const hasHand = this.hasVersionAtLeast('1.26.70');
+    const hasCooldown = this.hasVersionAtLeast('1.26.30');
     try {
       this.client.queue('inventory_transaction', {
         transaction: {
@@ -1192,11 +1292,13 @@ export class BedrockClientAdapter implements MinecraftAdapter {
             block_position: { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
             face,
             hotbar_slot: this.selectedSlot,
-            held_item: { network_id: 0 },
+            ...(hasHand ? { hand: 'main_hand' } : {}),
+            held_item: this.getHeldItemPayload(),
             player_pos: this.position,
             click_pos: { x: 0.5, y: 0.5, z: 0.5 },
             block_runtime_id: 0,
             client_prediction: 'success',
+            ...(hasCooldown ? { client_cooldown_state: 'off' } : {}),
           },
         },
       });
@@ -1217,14 +1319,21 @@ export class BedrockClientAdapter implements MinecraftAdapter {
   async finishBreakBlock(pos: Vec3, face = 1): Promise<boolean> {
     if (!this.client || this.status.state !== 'CONNECTED') return false;
     const bp = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
+    const hasHand = this.hasVersionAtLeast('1.26.70');
+    const hasCooldown = this.hasVersionAtLeast('1.26.30');
     try {
-      this.client.queue('player_action', {
-        runtime_entity_id: BigInt(this.runtimeEntityId || '0'),
-        action: 'stop_break',
-        position: bp,
-        result_position: bp,
-        face,
-      });
+      if (this.serverAuthBlockBreaking && this.status.movementAuthority !== 'client') {
+        this.pendingBlockActions.push({ action: 'stop_break', position: bp, face });
+      } else {
+        this.client.queue('player_action', {
+          runtime_entity_id: BigInt(this.runtimeEntityId || '0'),
+          action: 'stop_break',
+          position: bp,
+          result_position: bp,
+          face,
+        });
+        this.packetsSent++;
+      }
       this.client.queue('inventory_transaction', {
         transaction: {
           legacy: { legacy_request_id: 0 },
@@ -1236,15 +1345,17 @@ export class BedrockClientAdapter implements MinecraftAdapter {
             block_position: bp,
             face,
             hotbar_slot: this.selectedSlot,
-            held_item: { network_id: this.inventory.get(this.selectedSlot)?.runtimeId ?? 0 },
+            ...(hasHand ? { hand: 'main_hand' } : {}),
+            held_item: this.getHeldItemPayload(),
             player_pos: this.position,
             click_pos: { x: 0.5, y: 0.5, z: 0.5 },
             block_runtime_id: 0,
             client_prediction: 'success',
+            ...(hasCooldown ? { client_cooldown_state: 'off' } : {}),
           },
         },
       });
-      this.packetsSent += 2;
+      this.packetsSent++;
       return true;
     } catch (err) {
       this.logger?.warn('finishBreakBlock packet failed', {
@@ -1268,7 +1379,7 @@ export class BedrockClientAdapter implements MinecraftAdapter {
             entity_runtime_id: BigInt(runtimeId),
             action_type: 'interact',
             hotbar_slot: this.selectedSlot,
-            held_item: { network_id: this.inventory.get(this.selectedSlot)?.runtimeId ?? 0 },
+            held_item: this.getHeldItemPayload(),
             player_pos: this.position,
             click_pos: entity?.position ?? this.position,
           },
@@ -1287,8 +1398,9 @@ export class BedrockClientAdapter implements MinecraftAdapter {
 
   async useHeldItem(): Promise<boolean> {
     if (!this.client || this.status.state !== 'CONNECTED') return false;
+    const hasHand = this.hasVersionAtLeast('1.26.70');
+    const hasCooldown = this.hasVersionAtLeast('1.26.30');
     try {
-      const held = this.inventory.get(this.selectedSlot);
       this.client.queue('inventory_transaction', {
         transaction: {
           legacy: { legacy_request_id: 0 },
@@ -1300,11 +1412,13 @@ export class BedrockClientAdapter implements MinecraftAdapter {
             block_position: { x: 0, y: 0, z: 0 },
             face: 255,
             hotbar_slot: this.selectedSlot,
-            held_item: { network_id: held?.runtimeId ?? 0 },
+            ...(hasHand ? { hand: 'main_hand' } : {}),
+            held_item: this.getHeldItemPayload(),
             player_pos: this.position,
             click_pos: { x: 0, y: 0, z: 0 },
             block_runtime_id: 0,
             client_prediction: 'success',
+            ...(hasCooldown ? { client_cooldown_state: 'off' } : {}),
           },
         },
       });

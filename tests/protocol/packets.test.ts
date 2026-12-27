@@ -83,4 +83,69 @@ describe('Bedrock Packet Serialization Regression', () => {
       expect(buf.length).toBeGreaterThan(60);
     }
   });
+
+  it('encodes explicit 1.26.70 animate, TransactionUseItem, and player_auth_input block_action packets', () => {
+    const s = createSerializer('1.26.70');
+
+    const animBuf = s.createPacketBuffer({
+      name: 'animate',
+      params: {
+        action_id: 'swing_arm',
+        runtime_entity_id: 1n,
+        data: 0,
+        has_swing_source: false,
+        hand: 'main_hand',
+      },
+    });
+    expect(animBuf.length).toBeGreaterThan(4);
+
+    const txBuf = s.createPacketBuffer({
+      name: 'inventory_transaction',
+      params: {
+        transaction: {
+          legacy: { legacy_request_id: 0 },
+          transaction_type: 'item_use',
+          actions: [],
+          transaction_data: {
+            action_type: 'click_block',
+            trigger_type: 'player_input',
+            block_position: { x: 0, y: 64, z: 0 },
+            face: 1,
+            hotbar_slot: 0,
+            hand: 'main_hand',
+            held_item: { network_id: 0 },
+            player_pos: { x: 0, y: 64, z: 0 },
+            click_pos: { x: 0.5, y: 0.5, z: 0.5 },
+            block_runtime_id: 0,
+            client_prediction: 'success',
+            client_cooldown_state: 'off',
+          },
+        },
+      },
+    });
+    expect(txBuf.length).toBeGreaterThan(30);
+
+    const paiBlockBuf = s.createPacketBuffer({
+      name: 'player_auth_input',
+      params: {
+        pitch: 10,
+        yaw: 45,
+        position: { x: 1, y: 64, z: 2 },
+        move_vector: { x: 0, z: 0 },
+        head_yaw: 45,
+        input_data: ['block_action'],
+        input_mode: 'mouse',
+        play_mode: 'screen',
+        interaction_model: 'touch',
+        interact_rotation: { x: 10, z: 45 },
+        tick: 50000n,
+        delta: { x: 0, y: 0, z: 0 },
+        block_action: [{ action: 'start_break', position: { x: 2, y: 64, z: 2 }, face: 1 }],
+        analogue_move_vector: { x: 0, z: 0 },
+        camera_orientation: { x: -0.696, y: -0.174, z: 0.696 },
+        raw_move_vector: { x: 0, z: 0 },
+      },
+    });
+    expect(paiBlockBuf.length).toBeGreaterThan(70);
+  });
 });

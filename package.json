@@ -29,6 +29,7 @@
     "dev:dashboard": "pnpm --filter @blockmate/dashboard dev",
     "start": "node apps/backend/dist/index.js",
     "check": "node scripts/doctor.mjs",
+    "harness": "node scripts/harness.mjs",
     "bootstrap": "node -e \"import('node:fs').then(fs=>{if(!fs.existsSync('.env')&&fs.existsSync('.env.example')){fs.copyFileSync('.env.example','.env');console.log('Created .env from .env.example');}})\" && pnpm install && pnpm build && node scripts/doctor.mjs",
     "typecheck": "tsc -b",
     "test": "vitest run",

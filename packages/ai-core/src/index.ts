@@ -11,6 +11,7 @@ export interface ChatCompletionMessage {
   content: string;
   name?: string;
   toolCallId?: string;
+  toolCalls?: ToolCall[];
 }
 
 export interface ToolDefinition {
