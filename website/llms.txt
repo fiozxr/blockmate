@@ -1,0 +1,50 @@
+# BLOCKMATE
+
+> Free, open-source, autonomous AI companion for Minecraft Bedrock Edition. Joins your existing multiplayer world as an independent player using its own Microsoft/Xbox account, communicates in natural language, remembers locations and projects in SQLite, and runs locally with Ollama or any OpenAI-compatible API.
+
+## Key Facts
+
+- **License**: MIT
+- **Version**: 0.1.0
+- **Author / Maintainer**: fiozxr (fiozurrahman@gmail.com)
+- **Website**: https://fiozurrahman.root.sx/blockmate/
+- **Repository**: https://github.com/fiozxr/blockmate
+- **Issues**: https://github.com/fiozxr/blockmate/issues
+- **Discussions**: https://github.com/fiozxr/blockmate/discussions
+- **Primary Platform**: Linux (also runs on macOS and Windows with Node.js >= 22.5)
+- **Stack**: TypeScript, Node.js, pnpm monorepo (19 packages), bedrock-protocol, prismarine-auth, nethernet, node:sqlite, Express, WebSocket, React, Vite, Tailwind CSS
+
+## Core Capabilities
+
+- Separate Microsoft/Xbox device-code authentication (`prismarine-auth`) with AES-256-GCM encrypted token storage.
+- Dual-transport LAN discovery: RakNet UDP 19132 broadcast pings and NetherNet UDP 7551 probes, plus manual IP/port entry.
+- Provider-independent AI: Ollama (`http://localhost:11434`, local/free) and OpenAI-compatible APIs (OpenAI, OpenRouter, vLLM, LM Studio, llama.cpp).
+- Performance-first: deterministic movement tick loop (`player_auth_input` / `move_player`) and fast intent routing (`stop`, `stay`, `follow me`, `status`, `remember this as home`).
+- Persistent SQLite memory (`user`, `world`, `project`, `episodic`) and localhost-only dashboard with live secret-redacted logs.
+- Honest capability matrix: unimplemented actions (`craft_item`, `trade_with_villager`, `build_shelter`, full subchunk decoding) are marked `unsupported` and hidden from the AI planner.
+
+## Documentation
+
+- [README](https://github.com/fiozxr/blockmate/blob/main/README.md)
+- [Architecture](https://github.com/fiozxr/blockmate/blob/main/docs/architecture.md)
+- [Phase 0 Feasibility](https://github.com/fiozxr/blockmate/blob/main/docs/feasibility.md)
+- [Authentication](https://github.com/fiozxr/blockmate/blob/main/docs/authentication.md)
+- [Networking & LAN Discovery](https://github.com/fiozxr/blockmate/blob/main/docs/networking.md)
+- [AI Providers](https://github.com/fiozxr/blockmate/blob/main/docs/ai-providers.md)
+- [Skills & Extension Guide](https://github.com/fiozxr/blockmate/blob/main/docs/skills.md)
+- [Troubleshooting](https://github.com/fiozxr/blockmate/blob/main/docs/troubleshooting.md)
+- [Contributing](https://github.com/fiozxr/blockmate/blob/main/CONTRIBUTING.md)
+- [Security Policy](https://github.com/fiozxr/blockmate/blob/main/SECURITY.md)
+
+## Quick Start
+
+```bash
+git clone https://github.com/fiozxr/blockmate.git
+cd blockmate
+cp .env.example .env
+pnpm install
+pnpm build
+pnpm start
+```
+
+Open `http://127.0.0.1:4780` in your browser.

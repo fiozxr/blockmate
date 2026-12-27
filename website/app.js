@@ -218,6 +218,8 @@ if (!REDUCED_MOTION) {
     return;
   }
 
+  // Static HTML is pre-rendered for SEO; animate only in live browsers.
+  el.innerHTML = '';
   let idx = 0;
   function nextLine() {
     if (idx >= lines.length) return;

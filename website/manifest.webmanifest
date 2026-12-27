@@ -1,0 +1,18 @@
+{
+  "name": "BLOCKMATE — Minecraft Bedrock AI Companion",
+  "short_name": "BLOCKMATE",
+  "description": "Free, open-source autonomous AI companion for Minecraft Bedrock Edition with local Ollama support.",
+  "start_url": "/blockmate/",
+  "scope": "/blockmate/",
+  "display": "standalone",
+  "background_color": "#060708",
+  "theme_color": "#059669",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23059669'/%3E%3Cpath d='M18 22l14-8 14 8v20l-14 8-14-8V22z' fill='none' stroke='white' stroke-width='4' stroke-linejoin='round'/%3E%3Cpath d='M18 22l14 8 14-8M32 30v20' fill='none' stroke='white' stroke-width='4' stroke-linejoin='round'/%3E%3C/svg%3E",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
