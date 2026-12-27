@@ -350,16 +350,58 @@ export class CompanionAgent {
       let replyText = response.content.trim();
       let plannedActions: Array<{ skillId: string; params: Record<string, unknown> }> = [];
 
+      // Flexibly normalize JSON shapes from different local/hosted LLMs
+      // (supports skillId/skill/name/tool, params/parameters/args, actions/action/tool_calls)
+      const normalizeActionItem = (item: unknown): { skillId: string; params: Record<string, unknown> } | null => {
+        if (typeof item === 'string' && item.trim()) {
+          return { skillId: item.trim(), params: {} };
+        }
+        if (!item || typeof item !== 'object') return null;
+        const o = item as Record<string, unknown>;
+        const rawId = o['skillId'] ?? o['skill_id'] ?? o['skill'] ?? o['name'] ?? o['tool'] ?? o['action'];
+        if (typeof rawId !== 'string' || !rawId.trim()) return null;
+        const rawParams = o['params'] ?? o['parameters'] ?? o['args'] ?? o['arguments'];
+        const params =
+          rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams)
+            ? (rawParams as Record<string, unknown>)
+            : {};
+        return { skillId: rawId.trim(), params };
+      };
+
       try {
         const json = extractJsonFromText(response.content);
         const validated = PlannedActionResponseSchema.safeParse(json);
         if (validated.success) {
           replyText = validated.data.reply;
           plannedActions = validated.data.actions;
+        } else if (json && typeof json === 'object') {
+          const obj = json as Record<string, unknown>;
+          if (typeof obj['reply'] === 'string' && obj['reply'].trim()) {
+            replyText = obj['reply'].trim();
+          } else if (typeof obj['message'] === 'string' && obj['message'].trim()) {
+            replyText = obj['message'].trim();
+          }
+          const rawList = obj['actions'] ?? obj['tool_calls'] ?? (obj['action'] ? [obj['action']] : []);
+          if (Array.isArray(rawList)) {
+            plannedActions = rawList
+              .map(normalizeActionItem)
+              .filter((a): a is { skillId: string; params: Record<string, unknown> } => a !== null)
+              .slice(0, 8);
+          }
         }
       } catch {
         // Model replied with plain natural language — keep it honestly with zero actions
-        this.logger?.debug('AI response was plain text; skipping action execution');
+        this.logger?.debug('AI response was plain text; skipping action execution', {
+          preview: response.content.slice(0, 120),
+        });
+      }
+
+      // Also honor native function/tool calls if the provider returned them
+      if (plannedActions.length === 0 && response.toolCalls.length > 0) {
+        plannedActions = response.toolCalls.map((tc) => ({
+          skillId: tc.name,
+          params: tc.arguments ?? {},
+        }));
       }
 
       const validActions = plannedActions.filter((a) => {

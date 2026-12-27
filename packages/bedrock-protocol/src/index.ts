@@ -36,14 +36,14 @@ interface LoosePacket {
 
 const DEFAULT_POSITION: Vec3 = { x: 0, y: 64, z: 0 };
 
-// Bedrock player_auth_input bit flags
+// Verified Bedrock InputFlag bit positions (from minecraft-data InputFlag / InputData)
 const INPUT_FLAG_JUMPING = 1n << 6n;
-const INPUT_FLAG_SNEAKING = 1n << 1n;
-const INPUT_FLAG_SPRINTING = 1n << 2n;
-const INPUT_FLAG_UP = 1n << 16n;
-const INPUT_FLAG_DOWN = 1n << 17n;
-const INPUT_FLAG_LEFT = 1n << 18n;
-const INPUT_FLAG_RIGHT = 1n << 19n;
+const INPUT_FLAG_SNEAKING = 1n << 8n;
+const INPUT_FLAG_UP = 1n << 10n;
+const INPUT_FLAG_DOWN = 1n << 11n;
+const INPUT_FLAG_LEFT = 1n << 12n;
+const INPUT_FLAG_RIGHT = 1n << 13n;
+const INPUT_FLAG_SPRINTING = 1n << 20n;
 
 export interface BedrockClientAdapterOptions {
   authManager: AuthManager;
@@ -103,6 +103,7 @@ export class BedrockClientAdapter implements MinecraftAdapter {
   private packetsSent = 0;
   private startGameSeen = false;
   private spawnSeen = false;
+  private paiErrorLogged = false;
   private itemNamesByRuntimeId = new Map<number, string>();
   private blockNamesByStateId = new Map<number, string>();
   private loadedDataVersion = '';
@@ -616,6 +617,38 @@ export class BedrockClientAdapter implements MinecraftAdapter {
       this.emit('entityAdd', entity);
     });
 
+    anyClient.on('correct_player_move_prediction', (pkt: unknown) => {
+      this.packetsReceived++;
+      const p = pkt as LoosePacket;
+      const pos = p['position'] as Vec3 | undefined;
+      if (pos && typeof pos.x === 'number') {
+        this.position = { x: pos.x, y: pos.y, z: pos.z };
+        this.onGround = Boolean(p['on_ground']);
+        this.emit('position', { position: { ...this.position }, yaw: this.yaw, pitch: this.pitch, onGround: this.onGround });
+      }
+    });
+
+    anyClient.on('move_entity_delta', (pkt: unknown) => {
+      this.packetsReceived++;
+      const p = pkt as LoosePacket;
+      const runtimeId = String(p['runtime_entity_id'] ?? '');
+      if (!runtimeId) return;
+      const targetEntity = this.entities.get(runtimeId) ?? this.players.get(runtimeId);
+      if (!targetEntity) return;
+      const nextPos = {
+        x: typeof p['x'] === 'number' ? p['x'] : targetEntity.position.x,
+        y: typeof p['y'] === 'number' ? p['y'] : targetEntity.position.y,
+        z: typeof p['z'] === 'number' ? p['z'] : targetEntity.position.z,
+      };
+      targetEntity.position = nextPos;
+      targetEntity.lastSeenAt = Date.now();
+      if (this.players.has(runtimeId)) {
+        this.emit('playerUpdate', { runtimeId, position: nextPos });
+      } else {
+        this.emit('entityUpdate', { runtimeId, position: nextPos });
+      }
+    });
+
     anyClient.on('move_entity', (pkt: unknown) => {
       this.packetsReceived++;
       const p = pkt as LoosePacket;
@@ -811,6 +844,7 @@ export class BedrockClientAdapter implements MinecraftAdapter {
       if (this.movement.yaw !== undefined) this.yaw = this.movement.yaw;
       if (this.movement.pitch !== undefined) this.pitch = this.movement.pitch;
 
+      const prevPos = this.position;
       if (moveZ !== 0 || moveX !== 0) {
         const speed = this.movement.sprint ? 0.28 : this.movement.sneak ? 0.09 : 0.21;
         const rad = (this.yaw * Math.PI) / 180;
@@ -818,12 +852,21 @@ export class BedrockClientAdapter implements MinecraftAdapter {
         const fz = Math.cos(rad);
         const rx = Math.cos(rad);
         const rz = Math.sin(rad);
+        const dy = this.movement.jump && this.onGround ? 0.42 : 0;
         this.position = {
           x: this.position.x + (fx * moveZ + rx * moveX) * speed,
-          y: this.position.y,
+          y: this.position.y + dy,
           z: this.position.z + (fz * moveZ + rz * moveX) * speed,
         };
+      } else if (this.movement.jump && this.onGround) {
+        this.position = { x: this.position.x, y: this.position.y + 0.42, z: this.position.z };
       }
+
+      const delta = {
+        x: this.position.x - prevPos.x,
+        y: this.position.y - prevPos.y,
+        z: this.position.z - prevPos.z,
+      };
 
       if (this.status.movementAuthority === 'client') {
         try {
@@ -839,18 +882,51 @@ export class BedrockClientAdapter implements MinecraftAdapter {
             tick: this.tickCounter,
           });
           this.packetsSent++;
-        } catch {
-          // ignore transient serialization errors on disconnect
+        } catch (err) {
+          if (!this.paiErrorLogged) {
+            this.paiErrorLogged = true;
+            this.logger?.warn('move_player serialization failed', {
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
         }
       } else {
-        let flags = 0n;
-        if (this.movement.forward) flags |= INPUT_FLAG_UP;
-        if (this.movement.backward) flags |= INPUT_FLAG_DOWN;
-        if (this.movement.left) flags |= INPUT_FLAG_LEFT;
-        if (this.movement.right) flags |= INPUT_FLAG_RIGHT;
-        if (this.movement.jump) flags |= INPUT_FLAG_JUMPING;
-        if (this.movement.sneak) flags |= INPUT_FLAG_SNEAKING;
-        if (this.movement.sprint) flags |= INPUT_FLAG_SPRINTING;
+        const anyClient = this.client as unknown as {
+          options?: { version?: string };
+          versionGreaterThanOrEqualTo?: (v: string) => boolean;
+        };
+        const version = anyClient.options?.version ?? this.status.protocolVersion ?? '';
+        const usesInputArray =
+          typeof anyClient.versionGreaterThanOrEqualTo === 'function'
+            ? anyClient.versionGreaterThanOrEqualTo('1.26.40')
+            : version === '1.26.40' ||
+              version === '1.26.45' ||
+              version === '1.26.51' ||
+              version === '1.26.60' ||
+              version === '1.26.70';
+
+        let inputData: unknown;
+        if (usesInputArray) {
+          const arr: string[] = [];
+          if (this.movement.forward) arr.push('up');
+          if (this.movement.backward) arr.push('down');
+          if (this.movement.left) arr.push('left');
+          if (this.movement.right) arr.push('right');
+          if (this.movement.jump) arr.push('jumping', 'jump_current_raw');
+          if (this.movement.sneak) arr.push('sneaking', 'sneak_current_raw');
+          if (this.movement.sprint) arr.push('sprinting');
+          inputData = arr;
+        } else {
+          let flags = 0n;
+          if (this.movement.forward) flags |= INPUT_FLAG_UP;
+          if (this.movement.backward) flags |= INPUT_FLAG_DOWN;
+          if (this.movement.left) flags |= INPUT_FLAG_LEFT;
+          if (this.movement.right) flags |= INPUT_FLAG_RIGHT;
+          if (this.movement.jump) flags |= INPUT_FLAG_JUMPING;
+          if (this.movement.sneak) flags |= INPUT_FLAG_SNEAKING;
+          if (this.movement.sprint) flags |= INPUT_FLAG_SPRINTING;
+          inputData = { _value: flags };
+        }
 
         try {
           this.client.queue('player_auth_input', {
@@ -859,22 +935,27 @@ export class BedrockClientAdapter implements MinecraftAdapter {
             position: this.position,
             move_vector: { x: moveX, z: moveZ },
             head_yaw: this.yaw,
-            input_data: { _value: flags },
+            input_data: inputData,
             input_mode: 'mouse',
             play_mode: 'screen',
             interaction_model: 'touch',
             interact_rotation: { x: this.pitch, z: this.yaw },
             tick: this.tickCounter,
-            delta: { x: 0, y: 0, z: 0 },
+            delta,
             analogue_move_vector: { x: moveX, z: moveZ },
             camera_orientation: { x: 0, y: 0, z: 0 },
             raw_move_vector: { x: moveX, z: moveZ },
           });
           this.packetsSent++;
         } catch (err) {
-          this.logger?.debug('player_auth_input serialization skipped', {
-            error: err instanceof Error ? err.message : String(err),
-          });
+          if (!this.paiErrorLogged) {
+            this.paiErrorLogged = true;
+            this.logger?.error('player_auth_input serialization failed — bot movement blocked!', {
+              version,
+              usesInputArray,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
         }
       }
 
