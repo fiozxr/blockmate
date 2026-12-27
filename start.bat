@@ -54,6 +54,25 @@ if not exist "apps\backend\dist\index.js" (
 
 node scripts\doctor.mjs
 
+set "SKIP_HARNESS=%BLOCKMATE_SKIP_HARNESS%"
+set "HARNESS_LIVE=0"
+for %%A in (%*) do (
+  if /I "%%~A"=="--skip-harness" set "SKIP_HARNESS=1"
+  if /I "%%~A"=="--harness-live" set "HARNESS_LIVE=1"
+)
+
+if not "%SKIP_HARNESS%"=="1" (
+  if "%HARNESS_LIVE%"=="1" (
+    echo   [HARNESS] Running live AI provider tool-calling probe...
+    node scripts\harness.mjs --use-saved
+    if errorlevel 1 echo   [WARN] Live harness reported failures ^(continuing startup^).
+  ) else (
+    echo   [HARNESS] Running offline agent ^& Bedrock packet check...
+    node scripts\harness.mjs
+    if errorlevel 1 echo   [WARN] Harness reported failures ^(continuing startup^).
+  )
+)
+
 echo.
 echo   Opening http://127.0.0.1:4780 in your browser...
 echo   Keep this window open while BLOCKMATE is running. Press Ctrl+C to stop.

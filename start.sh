@@ -45,6 +45,27 @@ fi
 
 node scripts/doctor.mjs || true
 
+# Run the offline tool-calling & Bedrock packet harness on startup.
+# Flags: --skip-harness (skip), --harness-live (probe saved AI provider too).
+SKIP_HARNESS="${BLOCKMATE_SKIP_HARNESS:-0}"
+HARNESS_LIVE=0
+for arg in "$@"; do
+  case "$arg" in
+    --skip-harness) SKIP_HARNESS=1 ;;
+    --harness-live) HARNESS_LIVE=1 ;;
+  esac
+done
+
+if [ "$SKIP_HARNESS" != "1" ]; then
+  if [ "$HARNESS_LIVE" = "1" ]; then
+    echo "  [HARNESS] Running live AI provider tool-calling probe..."
+    node scripts/harness.mjs --use-saved || echo "  [WARN] Live harness reported failures (continuing startup)."
+  else
+    echo "  [HARNESS] Running offline agent & Bedrock packet check..."
+    node scripts/harness.mjs || echo "  [WARN] Harness reported failures (continuing startup)."
+  fi
+fi
+
 URL="http://127.0.0.1:4780"
 echo ""
 echo "  → Opening BLOCKMATE dashboard at $URL"
