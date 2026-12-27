@@ -7,9 +7,11 @@ import { AuthCard } from '../components/AuthCard';
 export function OverviewPage({
   snapshot,
   onNavigate,
+  onAuthUpdate,
 }: {
   snapshot: DashboardSnapshot;
   onNavigate: (tab: string) => void;
+  onAuthUpdate?: (auth: DashboardSnapshot['auth']) => void;
 }) {
   const { connection, world, companion, auth } = snapshot;
   const pos = world.position;
@@ -75,7 +77,7 @@ export function OverviewPage({
         </div>
       </div>
 
-      <AuthCard auth={auth} />
+      <AuthCard auth={auth} onAuthUpdate={onAuthUpdate} />
 
       {/* Live End-User Setup Checklist */}
       <div className="card p-5">

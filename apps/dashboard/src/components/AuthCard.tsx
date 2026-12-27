@@ -3,14 +3,44 @@ import { ShieldCheck, ExternalLink, LogOut, RefreshCw, Copy, Check } from 'lucid
 import type { AuthState } from '../lib/types';
 import { apiRequest } from '../lib/api';
 
-export function AuthCard({ auth }: { auth: AuthState }) {
+export function AuthCard({ auth, onAuthUpdate }: { auth: AuthState; onAuthUpdate?: (state: AuthState) => void }) {
   const [busy, setBusy] = useState(false);
+  const [checking, setChecking] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [statusNote, setStatusNote] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+
+  const checkStatus = async () => {
+    setChecking(true);
+    setErr(null);
+    setStatusNote(null);
+    try {
+      const fresh = await apiRequest<AuthState>('/api/auth/validate', { method: 'POST' });
+      onAuthUpdate?.(fresh);
+      if (fresh.status === 'authenticated' && fresh.profile) {
+        setStatusNote(`Authorized as ${fresh.profile.gamertag} (XUID: ${fresh.profile.xuid}).`);
+      } else if (fresh.status === 'awaiting_device_code' && fresh.deviceCode) {
+        setStatusNote(`Still waiting for Microsoft approval — enter code ${fresh.deviceCode.userCode} at ${fresh.deviceCode.verificationUri}.`);
+      } else if (fresh.status === 'authenticating') {
+        setStatusNote('Authorization in progress with Microsoft / Xbox Live…');
+      } else if (fresh.status === 'expired') {
+        setStatusNote('Session expired — please click Refresh / Switch Account to sign in again.');
+      } else if (fresh.status === 'error') {
+        setErr(fresh.error?.message ?? 'Authentication error.');
+      } else {
+        setStatusNote('Not signed in yet. Click "Sign in with Microsoft" to get a device code.');
+      }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setChecking(false);
+    }
+  };
 
   const startLogin = async (forceRefresh = false) => {
     setBusy(true);
     setErr(null);
+    setStatusNote(null);
     try {
       await apiRequest('/api/auth/signin', {
         method: 'POST',
@@ -26,8 +56,10 @@ export function AuthCard({ auth }: { auth: AuthState }) {
   const logout = async () => {
     setBusy(true);
     setErr(null);
+    setStatusNote(null);
     try {
-      await apiRequest('/api/auth/logout', { method: 'POST' });
+      const fresh = await apiRequest<AuthState>('/api/auth/logout', { method: 'POST' });
+      onAuthUpdate?.(fresh);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -105,6 +137,18 @@ export function AuthCard({ auth }: { auth: AuthState }) {
         </div>
       )}
 
+      {statusNote && (
+        <div
+          className={`mt-3 rounded-lg border p-3 text-xs ${
+            auth.status === 'authenticated'
+              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+              : 'border-sky-500/30 bg-sky-500/10 text-sky-400'
+          }`}
+        >
+          {statusNote}
+        </div>
+      )}
+
       {(err || auth.error) && (
         <div className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-400">
           {err ?? auth.error?.message}
@@ -117,11 +161,15 @@ export function AuthCard({ auth }: { auth: AuthState }) {
             Sign in with Microsoft
           </button>
         )}
+        <button onClick={checkStatus} disabled={checking || busy} className="btn-secondary">
+          <RefreshCw className={`h-4 w-4 ${checking ? 'animate-spin' : ''}`} />
+          {checking ? 'Checking…' : 'Refresh Status'}
+        </button>
         {auth.profile && (
           <>
             <button onClick={() => startLogin(true)} disabled={busy} className="btn-secondary">
               <RefreshCw className="h-4 w-4" />
-              Refresh / Switch Account
+              Switch Account
             </button>
             <button onClick={logout} disabled={busy} className="btn-danger">
               <LogOut className="h-4 w-4" />

@@ -1,8 +1,34 @@
 import { useEffect, useState } from 'react';
-import { Radar, Plug, Unplug, RefreshCw, Server, Clock, HelpCircle } from 'lucide-react';
-import type { ConnectionHistoryEntry, ConnectionStatus, DiscoveredServer, TransportType } from '../lib/types';
-import { apiRequest, formatTime } from '../lib/api';
+import { Radar, Plug, Unplug, RefreshCw, Server, Clock, HelpCircle, CheckCircle2, Loader2 } from 'lucide-react';
+import type { ConnectionHistoryEntry, ConnectionState, ConnectionStatus, DiscoveredServer, TransportType } from '../lib/types';
+import { apiRequest, formatDuration, formatTime } from '../lib/api';
 import { ConnectionBadge } from '../components/StatusBadge';
+
+const CONNECT_STAGES: Array<{ state: ConnectionState; label: string; pct: number }> = [
+  { state: 'SERVER_SELECTED', label: 'Selected', pct: 16 },
+  { state: 'AUTHENTICATING', label: 'Auth', pct: 34 },
+  { state: 'CONNECTING', label: 'Connecting', pct: 54 },
+  { state: 'SPAWNING', label: 'Spawning', pct: 74 },
+  { state: 'INITIALIZING', label: 'Initializing', pct: 90 },
+  { state: 'CONNECTED', label: 'Connected', pct: 100 },
+];
+
+const IN_PROGRESS_STATES = new Set<ConnectionState>([
+  'SERVER_SELECTED',
+  'AUTHENTICATING',
+  'CONNECTING',
+  'SPAWNING',
+  'INITIALIZING',
+  'RECONNECTING',
+]);
+
+function matchesConnectedTarget(srv: DiscoveredServer, target: ConnectionStatus['target']): boolean {
+  if (!target) return false;
+  if (srv.networkId && target.host && srv.host === target.host && srv.port === target.port) return true;
+  if (srv.host === target.host && srv.port === target.port) return true;
+  if (target.name && srv.name === target.name && srv.host === target.host) return true;
+  return false;
+}
 
 export function ConnectionPage({
   connection,
@@ -117,6 +143,25 @@ export function ConnectionPage({
     }
   };
 
+  const isConnecting = IN_PROGRESS_STATES.has(connection.state);
+  const isConnected = connection.state === 'CONNECTED';
+  const activeStageIdx =
+    connection.state === 'RECONNECTING'
+      ? 2
+      : CONNECT_STAGES.findIndex((s) => s.state === connection.state);
+  const progressPct =
+    connection.state === 'RECONNECTING'
+      ? 45
+      : activeStageIdx >= 0
+        ? CONNECT_STAGES[activeStageIdx]!.pct
+        : 0;
+
+  // Move the currently connected or connecting world out of Discovered LAN Worlds
+  const availableServers =
+    (isConnected || isConnecting) && connection.target
+      ? servers.filter((srv) => !matchesConnectedTarget(srv, connection.target))
+      : servers;
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -159,8 +204,93 @@ export function ConnectionPage({
         </div>
       )}
 
+      {/* Visual Connection Progress Bar */}
+      {isConnecting && (
+        <div className="card border-emerald-500/30 bg-emerald-500/5 p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 text-sm font-semibold">
+              <Loader2 className="h-4 w-4 animate-spin text-emerald-500" />
+              <span>
+                {connection.state === 'RECONNECTING'
+                  ? `Reconnecting (attempt ${connection.reconnectAttempt})…`
+                  : `Connecting to ${connection.target?.name ?? `${connection.target?.host}:${connection.target?.port}`}…`}
+              </span>
+            </div>
+            <span className="font-mono text-xs font-semibold text-emerald-500">{progressPct}%</span>
+          </div>
+
+          <div className="h-2.5 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800">
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-emerald-600 via-emerald-400 to-teal-400 transition-all duration-500 ease-out"
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+
+          <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+            {CONNECT_STAGES.map((stage, idx) => {
+              const done = activeStageIdx > idx;
+              const current = activeStageIdx === idx;
+              return (
+                <div key={stage.state} className="flex items-center gap-1.5 text-[11px]">
+                  <span
+                    className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border text-[9px] ${
+                      done
+                        ? 'border-emerald-500 bg-emerald-500 text-zinc-950'
+                        : current
+                          ? 'border-emerald-400 bg-emerald-500/20 text-emerald-400 animate-pulse'
+                          : 'border-zinc-400/40 text-zinc-500'
+                    }`}
+                  >
+                    {done ? '✓' : idx + 1}
+                  </span>
+                  <span className={done || current ? 'font-medium text-emerald-400' : 'text-zinc-500'}>
+                    {stage.label}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Connected World Section */}
+      {isConnected && connection.target && (
+        <div className="card border-emerald-500/40 bg-emerald-500/5 p-5">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-emerald-500">
+                <CheckCircle2 className="h-4 w-4" />
+                Connected World
+              </div>
+              <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                <span className="truncate text-lg font-semibold">
+                  {connection.target.name ?? `${connection.target.host}:${connection.target.port}`}
+                </span>
+                {connection.transport && (
+                  <span className="rounded bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] uppercase text-emerald-400">
+                    {connection.transport}
+                  </span>
+                )}
+              </div>
+              <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-xs text-zinc-500 dark:text-zinc-300">
+                <span className="font-mono">{connection.target.host}:{connection.target.port}</span>
+                {connection.protocolVersion && <span>v{connection.protocolVersion}</span>}
+                <span>Authority: <code className="font-mono">{connection.movementAuthority}</code></span>
+                {connection.connectedSince && (
+                  <span>Uptime: {formatDuration(Date.now() - connection.connectedSince)}</span>
+                )}
+              </div>
+            </div>
+            <button onClick={disconnect} disabled={busy} className="btn-danger shrink-0">
+              <Unplug className="h-4 w-4" />
+              Disconnect
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Step-by-step World Connection Guide */}
-      <details className="card p-5" open={servers.length === 0 && connection.state === 'DISCONNECTED'}>
+      <details className="card p-5" open={availableServers.length === 0 && connection.state === 'DISCONNECTED'}>
         <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-sm font-semibold">
           <span className="flex items-center gap-2">
             <HelpCircle className="h-4 w-4 text-emerald-500" />
@@ -213,15 +343,17 @@ export function ConnectionPage({
       <div className="card p-5">
         <div className="flex items-center gap-2 text-sm font-semibold">
           <Radar className="h-4 w-4 text-emerald-500" />
-          Discovered LAN Worlds ({servers.length})
+          Discovered LAN Worlds ({availableServers.length})
         </div>
-        {servers.length === 0 ? (
+        {availableServers.length === 0 ? (
           <p className="mt-3 text-sm text-zinc-500">
-            No worlds discovered yet. Make sure the Bedrock world has Multiplayer / LAN enabled on the same subnet, or connect manually below.
+            {isConnected || isConnecting
+              ? 'Your active world has been moved above. No other LAN worlds discovered.'
+              : 'No worlds discovered yet. Make sure the Bedrock world has Multiplayer / LAN enabled on the same subnet, or connect manually below.'}
           </p>
         ) : (
           <div className="mt-4 grid gap-3 md:grid-cols-2">
-            {servers.map((srv) => (
+            {availableServers.map((srv) => (
               <div
                 key={srv.id}
                 className="flex items-center justify-between gap-3 rounded-lg border border-zinc-200 p-3.5 dark:border-zinc-800"

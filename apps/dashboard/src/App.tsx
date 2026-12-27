@@ -204,7 +204,13 @@ export default function App() {
       {/* Main Content */}
       <main className="flex-1 overflow-y-auto p-6 lg:p-8">
         <div className="mx-auto max-w-6xl">
-          {tab === 'overview' && <OverviewPage snapshot={snapshot} onNavigate={setTab} />}
+          {tab === 'overview' && (
+            <OverviewPage
+              snapshot={snapshot}
+              onNavigate={setTab}
+              onAuthUpdate={(auth) => setSnapshot((prev) => (prev ? { ...prev, auth } : prev))}
+            />
+          )}
           {tab === 'connection' && (
             <ConnectionPage
               connection={snapshot.connection}
@@ -237,6 +243,7 @@ export default function App() {
               config={snapshot.config}
               auth={snapshot.auth}
               onThemeChange={applyTheme}
+              onAuthUpdate={(auth) => setSnapshot((prev) => (prev ? { ...prev, auth } : prev))}
             />
           )}
         </div>

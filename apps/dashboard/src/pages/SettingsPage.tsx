@@ -8,10 +8,12 @@ export function SettingsPage({
   config,
   auth,
   onThemeChange,
+  onAuthUpdate,
 }: {
   config: AppConfig;
   auth: AuthState;
   onThemeChange: (theme: 'dark' | 'light') => void;
+  onAuthUpdate?: (auth: AuthState) => void;
 }) {
   const [draft, setDraft] = useState<AppConfig>(config);
   const [saved, setSaved] = useState(false);
@@ -52,7 +54,7 @@ export function SettingsPage({
         </button>
       </div>
 
-      <AuthCard auth={auth} />
+      <AuthCard auth={auth} onAuthUpdate={onAuthUpdate} />
 
       <div className="grid gap-4 lg:grid-cols-2">
         <div className="card p-5 space-y-4">
