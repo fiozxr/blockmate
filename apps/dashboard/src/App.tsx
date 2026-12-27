@@ -206,7 +206,13 @@ export default function App() {
         <div className="mx-auto max-w-6xl">
           {tab === 'overview' && <OverviewPage snapshot={snapshot} onNavigate={setTab} />}
           {tab === 'connection' && (
-            <ConnectionPage connection={snapshot.connection} servers={snapshot.discoveredServers} />
+            <ConnectionPage
+              connection={snapshot.connection}
+              servers={snapshot.discoveredServers}
+              onServersUpdate={(discoveredServers) =>
+                setSnapshot((prev) => (prev ? { ...prev, discoveredServers } : prev))
+              }
+            />
           )}
           {tab === 'companion' && (
             <CompanionPage

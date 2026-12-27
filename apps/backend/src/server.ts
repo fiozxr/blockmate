@@ -443,9 +443,9 @@ export class BlockmateServer {
       res.json(this.discovery.getServers());
     }));
 
-    this.app.post('/api/discovery/scan', wrap((_req, res) => {
-      this.discovery.scan();
-      res.json({ ok: true, servers: this.discovery.getServers() });
+    this.app.post('/api/discovery/scan', wrap(async (_req, res) => {
+      const report = await this.discovery.rescanAndWait(1500);
+      res.json({ ok: true, ...report });
     }));
 
     this.app.post('/api/discovery/ping', wrap(async (req, res) => {
@@ -472,8 +472,24 @@ export class BlockmateServer {
         res.status(400).json({ error: parsed.error.message });
         return;
       }
+      if (parsed.data.host.trim() === 'lan') {
+        res.status(400).json({
+          error: 'Invalid server host "lan". Please click Rescan LAN or enter the host IPv4 address manually.',
+        });
+        return;
+      }
+      if (parsed.data.networkId && !/^\d+$/.test(parsed.data.networkId.trim())) {
+        res.status(400).json({
+          error: `Invalid NetherNet network ID "${parsed.data.networkId}". Please click Rescan LAN.`,
+        });
+        return;
+      }
       this.recordConnectionHistory(parsed.data, false);
-      void this.adapter.connect(parsed.data).catch(() => undefined);
+      void this.adapter.connect(parsed.data).catch((err) => {
+        this.logs.child('network').error('Connection attempt failed', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
       res.status(202).json(this.adapter.getStatus());
     }));
 

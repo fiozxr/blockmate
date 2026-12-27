@@ -7,9 +7,11 @@ import { ConnectionBadge } from '../components/StatusBadge';
 export function ConnectionPage({
   connection,
   servers,
+  onServersUpdate,
 }: {
   connection: ConnectionStatus;
   servers: DiscoveredServer[];
+  onServersUpdate?: (servers: DiscoveredServer[]) => void;
 }) {
   const [host, setHost] = useState('127.0.0.1');
   const [port, setPort] = useState(19132);
@@ -20,6 +22,8 @@ export function ConnectionPage({
   const [username, setUsername] = useState('BlockmateBot');
   const [history, setHistory] = useState<ConnectionHistoryEntry[]>([]);
   const [pingResult, setPingResult] = useState<string | null>(null);
+  const [scanStatus, setScanStatus] = useState<string | null>(null);
+  const [scanning, setScanning] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -37,7 +41,26 @@ export function ConnectionPage({
 
   const rescan = async () => {
     setErr(null);
-    await apiRequest('/api/discovery/scan', { method: 'POST' });
+    setScanStatus(null);
+    setScanning(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        servers: DiscoveredServer[];
+        scannedAt: number;
+        broadcastAddresses: string[];
+        raknetActive: boolean;
+        nethernetActive: boolean;
+      }>('/api/discovery/scan', { method: 'POST' });
+      onServersUpdate?.(res.servers);
+      setScanStatus(
+        `Scanned ${res.broadcastAddresses.length} address(es) at ${formatTime(res.scannedAt)} — found ${res.servers.length} world(s) (RakNet: ${res.raknetActive ? 'on' : 'off'}, NetherNet: ${res.nethernetActive ? 'on' : 'off'}).`,
+      );
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setScanning(false);
+    }
   };
 
   const pingManual = async () => {
@@ -105,9 +128,9 @@ export function ConnectionPage({
         </div>
         <div className="flex items-center gap-3">
           <ConnectionBadge state={connection.state} />
-          <button onClick={rescan} className="btn-secondary">
-            <RefreshCw className="h-4 w-4" />
-            Rescan LAN
+          <button onClick={rescan} disabled={scanning} className="btn-secondary">
+            <RefreshCw className={`h-4 w-4 ${scanning ? 'animate-spin' : ''}`} />
+            {scanning ? 'Scanning…' : 'Rescan LAN'}
           </button>
           {connection.state !== 'DISCONNECTED' && connection.state !== 'FAILED' && (
             <button onClick={disconnect} disabled={busy} className="btn-danger">
@@ -117,6 +140,18 @@ export function ConnectionPage({
           )}
         </div>
       </div>
+
+      {scanStatus && (
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-400">
+          {scanStatus}
+        </div>
+      )}
+
+      {err && (
+        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-400">
+          {err}
+        </div>
+      )}
 
       {connection.error && (
         <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-400">

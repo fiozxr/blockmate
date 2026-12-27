@@ -93,11 +93,134 @@ export function parseRakNetPong(buffer: Buffer, rinfo: RemoteInfo, now = Date.no
   };
 }
 
+const GAMEMODE_BY_ID: Record<number, string> = {
+  0: 'Survival',
+  1: 'Creative',
+  2: 'Adventure',
+  3: 'Spectator',
+};
+
+function readVarInt(buf: Buffer, offset: number): { value: number; offset: number } {
+  let value = 0;
+  let shift = 0;
+  let pos = offset;
+  while (pos < buf.length && shift < 35) {
+    const byte = buf.readUInt8(pos++);
+    value |= (byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) return { value: value >>> 0, offset: pos };
+    shift += 7;
+  }
+  throw new Error('Truncated varint');
+}
+
+function readZigZag32(buf: Buffer, offset: number): { value: number; offset: number } {
+  const r = readVarInt(buf, offset);
+  return { value: (r.value >>> 1) ^ -(r.value & 1), offset: r.offset };
+}
+
 /**
- * Computes IPv4 broadcast addresses across all active non-internal interfaces.
+ * Decodes a NetherNet binary advertisement buffer (layout v4 or v7) as emitted by
+ * Minecraft Bedrock over UDP 7551 (hex-encoded in `packet.data`).
+ */
+export function parseNethernetAdvertisement(data: Buffer | string): {
+  motd?: string;
+  levelName?: string;
+  version?: string;
+  protocolVersion?: number;
+  playerCount?: number;
+  maxPlayers?: number;
+  gameMode?: string;
+} | null {
+  try {
+    const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'hex');
+    if (buf.length < 4) return null;
+    const layoutVersion = buf.readUInt8(0);
+    let pos = 1;
+
+    if (layoutVersion === 4) {
+      const motdLen = buf.readUInt8(pos++);
+      if (pos + motdLen > buf.length) return null;
+      const motd = buf.subarray(pos, pos + motdLen).toString('utf8').replace(/§./g, '').trim();
+      pos += motdLen;
+
+      const levelLen = buf.readUInt8(pos++);
+      if (pos + levelLen > buf.length) return null;
+      const levelName = buf.subarray(pos, pos + levelLen).toString('utf8').replace(/§./g, '').trim();
+      pos += levelLen;
+
+      const gamemodeId = pos < buf.length ? buf.readUInt8(pos++) : undefined;
+      const playerCount = pos + 4 <= buf.length ? buf.readInt32LE(pos) : undefined;
+      pos += 4;
+      const maxPlayers = pos + 4 <= buf.length ? buf.readInt32LE(pos) : undefined;
+
+      return {
+        motd: motd || undefined,
+        levelName: levelName || undefined,
+        playerCount: playerCount !== undefined && playerCount >= 0 ? playerCount : undefined,
+        maxPlayers: maxPlayers !== undefined && maxPlayers > 0 ? maxPlayers : undefined,
+        gameMode: gamemodeId !== undefined ? GAMEMODE_BY_ID[gamemodeId] : undefined,
+      };
+    }
+
+    if (layoutVersion === 7) {
+      const mLen = readVarInt(buf, pos);
+      pos = mLen.offset;
+      if (pos + mLen.value > buf.length) return null;
+      const motd = buf.subarray(pos, pos + mLen.value).toString('utf8').replace(/§./g, '').trim();
+      pos += mLen.value;
+
+      const proto = readZigZag32(buf, pos);
+      pos = proto.offset;
+
+      const vLen = readVarInt(buf, pos);
+      pos = vLen.offset;
+      if (pos + vLen.value > buf.length) return null;
+      const version = buf.subarray(pos, pos + vLen.value).toString('utf8').trim();
+      pos += vLen.value;
+
+      const lLen = readVarInt(buf, pos);
+      pos = lLen.offset;
+      if (pos + lLen.value > buf.length) return null;
+      const levelName = buf.subarray(pos, pos + lLen.value).toString('utf8').replace(/§./g, '').trim();
+      pos += lLen.value;
+
+      const players = readZigZag32(buf, pos);
+      pos = players.offset;
+      const maxP = readZigZag32(buf, pos);
+      pos = maxP.offset;
+      const gm = readZigZag32(buf, pos);
+
+      return {
+        motd: motd || undefined,
+        levelName: levelName || undefined,
+        version: version || undefined,
+        protocolVersion: proto.value > 0 ? proto.value : undefined,
+        playerCount: players.value >= 0 ? players.value : undefined,
+        maxPlayers: maxP.value > 0 ? maxP.value : undefined,
+        gameMode: GAMEMODE_BY_ID[gm.value],
+      };
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export interface ScanReport {
+  servers: DiscoveredServer[];
+  scannedAt: number;
+  broadcastAddresses: string[];
+  raknetActive: boolean;
+  nethernetActive: boolean;
+}
+
+/**
+ * Computes IPv4 broadcast addresses across all active non-internal interfaces,
+ * plus global broadcast and loopback (for worlds hosted on the same machine).
  */
 export function getBroadcastAddresses(): string[] {
-  const result = new Set<string>(['255.255.255.255']);
+  const result = new Set<string>(['255.255.255.255', '127.0.0.1']);
   const ifaces = networkInterfaces();
   for (const entries of Object.values(ifaces)) {
     if (!entries) continue;
@@ -245,47 +368,68 @@ export class DiscoveryService {
   private async startNethernetProbe(): Promise<void> {
     try {
       const mod = await import('nethernet');
-      // Use a random non-matching target networkId purely to trigger LAN pong advertisements.
+      // Use target networkId 0n purely to solicit LAN discovery_response advertisements.
       const client = new mod.Client(0n, '255.255.255.255');
-      client.on('pong', (packet: { senderId?: bigint; data?: Buffer; rinfo?: RemoteInfo }) => {
-        try {
-          const senderId = packet.senderId ? packet.senderId.toString() : 'unknown';
-          const host = packet.rinfo?.address ?? 'lan';
-          let name = `NetherNet World (${senderId.slice(0, 8)})`;
-          let playerCount: number | undefined;
-          let maxPlayers: number | undefined;
-          let version: string | undefined;
-          let protocolVersion: number | undefined;
-
-          if (packet.data && packet.data.length > 0) {
-            // Try decoding printable UTF-8 metadata hints cleanly if present
-            const str = packet.data.toString('utf8');
-            const printable = str.replace(/[^\x20-\x7E]/g, ' ').replace(/\s+/g, ' ').trim();
-            if (printable.length >= 2 && printable.length <= 120) {
-              name = printable;
-            }
-          }
-
-          this.upsertServer({
-            id: `nethernet:${senderId}`,
-            name,
-            host,
-            port: NETHERNET_LAN_PORT,
-            edition: 'BEDROCK',
-            protocolVersion,
-            version,
-            playerCount,
-            maxPlayers,
-            networkId: senderId,
-            transport: 'nethernet',
-            firstSeenAt: Date.now(),
-            lastSeenAt: Date.now(),
-            source: 'lan-nethernet',
-          });
-        } catch {
-          // ignore malformed advertisement
-        }
+      // Critical: always attach an error listener to the underlying UDP socket so
+      // network/DNS errors never crash the Node.js process.
+      client.socket?.on?.('error', (err: Error) => {
+        this.logger?.debug('NetherNet discovery socket error', { error: err.message });
       });
+
+      client.on(
+        'pong',
+        (packet: {
+          sender_id?: bigint | string | number;
+          senderId?: bigint | string | number;
+          data?: Buffer | string;
+          rinfo?: RemoteInfo;
+        }) => {
+          try {
+            // nethernet@1.1.2 emits `packet.params` with `sender_id` and hex-string `data`;
+            // the peer RemoteInfo is stored in `client.addresses` keyed by BigInt(sender_id).
+            const rawId = packet.sender_id ?? packet.senderId;
+            if (rawId === undefined || rawId === null) return;
+            const senderIdStr = String(rawId).trim();
+            if (!/^\d+$/.test(senderIdStr)) return;
+
+            const rinfo =
+              packet.rinfo ??
+              (client.addresses instanceof Map ? client.addresses.get(BigInt(senderIdStr)) : undefined);
+            const host = rinfo?.address;
+            if (!host || host === 'lan') return;
+            const port = rinfo?.port ?? NETHERNET_LAN_PORT;
+
+            const ad = packet.data ? parseNethernetAdvertisement(packet.data) : null;
+            const name =
+              ad?.motd ||
+              ad?.levelName ||
+              `NetherNet World (${senderIdStr.slice(0, 8)})`;
+
+            this.upsertServer({
+              id: `nethernet:${senderIdStr}`,
+              name,
+              subMotd: ad?.levelName && ad.levelName !== name ? ad.levelName : undefined,
+              host,
+              port,
+              edition: 'BEDROCK',
+              protocolVersion: ad?.protocolVersion,
+              version: ad?.version,
+              playerCount: ad?.playerCount,
+              maxPlayers: ad?.maxPlayers,
+              gameMode: ad?.gameMode,
+              networkId: senderIdStr,
+              transport: 'nethernet',
+              firstSeenAt: Date.now(),
+              lastSeenAt: Date.now(),
+              source: 'lan-nethernet',
+            });
+          } catch (err) {
+            this.logger?.debug('Ignoring malformed NetherNet advertisement', {
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        },
+      );
       client.on('error', (err: Error) => {
         this.logger?.debug('NetherNet LAN probe error', { error: err.message });
       });
@@ -297,16 +441,26 @@ export class DiscoveryService {
     }
   }
 
-  scan(): void {
+  scan(): string[] {
+    const targets = getBroadcastAddresses();
+    // Refresh list so any expired/stale servers disappear right away.
+    this.emit();
+
     if (this.raknetSocket) {
       const ping = buildRakNetPing();
-      const targets = getBroadcastAddresses();
       for (const addr of targets) {
-        this.raknetSocket.send(ping, RAKNET_DEFAULT_PORT, addr, (err) => {
-          if (err) {
-            this.logger?.debug('RakNet broadcast send failed', { addr, error: err.message });
-          }
-        });
+        try {
+          this.raknetSocket.send(ping, RAKNET_DEFAULT_PORT, addr, (err) => {
+            if (err) {
+              this.logger?.debug('RakNet broadcast send failed', { addr, error: err.message });
+            }
+          });
+        } catch (err) {
+          this.logger?.debug('RakNet broadcast threw', {
+            addr,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
     }
     if (this.nethernetClient) {
@@ -318,6 +472,31 @@ export class DiscoveryService {
         });
       }
     }
+    return targets;
+  }
+
+  /**
+   * Triggers a fresh dual-transport LAN scan (re-opening sockets if needed) and
+   * waits briefly for UDP pong responses so UI Rescan gives immediate feedback.
+   */
+  async rescanAndWait(waitMs = 1500): Promise<ScanReport> {
+    if (!this.raknetSocket) {
+      await this.startRakNetSocket();
+    }
+    if (this.enableNethernet && !this.nethernetClient) {
+      await this.startNethernetProbe();
+    }
+    const broadcastAddresses = this.scan();
+    if (waitMs > 0) {
+      await new Promise<void>((r) => setTimeout(r, waitMs));
+    }
+    return {
+      servers: this.getServers(),
+      scannedAt: Date.now(),
+      broadcastAddresses,
+      raknetActive: this.raknetSocket !== null,
+      nethernetActive: this.nethernetClient !== null,
+    };
   }
 
   /**

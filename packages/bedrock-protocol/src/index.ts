@@ -207,17 +207,46 @@ export class BedrockClientAdapter implements MinecraftAdapter {
     const isOffline = Boolean(target.offline);
     const authState = this.authManager.getState();
 
+    // Validate host so invalid placeholder strings like "lan" can never trigger
+    // an unhandled dgram DNS lookup error inside nethernet/raknet.
+    const cleanHost = (target.host ?? '').trim();
+    if (!cleanHost || cleanHost === 'lan') {
+      const err: StructuredError = {
+        code: 'CONNECTION_FAILED',
+        message: 'Invalid server host address. Please rescan LAN or enter the host IPv4 address manually.',
+        recoverable: true,
+        timestamp: Date.now(),
+      };
+      this.transition('FAILED', { error: err });
+      throw new BlockmateError(err.code, err.message);
+    }
+
+    if (!isOffline && !authState.profile) {
+      const err: StructuredError = {
+        code: 'AUTH_FAILED',
+        message: 'Sign in with the bot Microsoft/Xbox account first (Overview), or enable Offline test server mode.',
+        recoverable: true,
+        timestamp: Date.now(),
+      };
+      this.transition('FAILED', { error: err });
+      throw new BlockmateError(err.code, err.message);
+    }
+
     if (!isOffline) {
       this.transition('AUTHENTICATING');
     }
 
+    const safeUsername = (
+      isOffline
+        ? (target.username || 'BlockmateBot')
+        : (authState.profile?.gamertag || target.username || 'BlockmateBot')
+    ).trim() || 'BlockmateBot';
+
     const opts: ClientOptions = {
-      host: target.host,
+      host: cleanHost,
       port: target.port,
       offline: isOffline,
-      username: isOffline
-        ? (target.username || 'BlockmateBot')
-        : (authState.profile?.gamertag || target.username || 'BlockmateBot'),
+      username: safeUsername,
       version: target.version || undefined,
       connectTimeout: 12000,
       pingTimeout: target.transport === 'nethernet' ? 8000 : 2500,
@@ -234,11 +263,27 @@ export class BedrockClientAdapter implements MinecraftAdapter {
     }
 
     if (target.transport === 'nethernet' || target.networkId) {
+      const rawNetId = target.networkId ? String(target.networkId).trim() : '';
+      let validNetworkId: bigint | undefined;
+      if (rawNetId) {
+        if (!/^\d+$/.test(rawNetId)) {
+          const err: StructuredError = {
+            code: 'CONNECTION_FAILED',
+            message: `Invalid NetherNet network ID "${rawNetId}". Please click Rescan LAN to rediscover the world.`,
+            recoverable: true,
+            timestamp: Date.now(),
+          };
+          this.transition('FAILED', { error: err });
+          throw new BlockmateError(err.code, err.message);
+        }
+        validNetworkId = BigInt(rawNetId);
+      }
+
       opts.transport = 'nethernet';
       opts.nethernet = {
         webrtcBackend: 'werift',
         signalling: 'lan',
-        ...(target.networkId ? { networkId: target.networkId } : {}),
+        ...(validNetworkId !== undefined ? { networkId: validNetworkId } : {}),
       };
     }
 
@@ -254,7 +299,17 @@ export class BedrockClientAdapter implements MinecraftAdapter {
     try {
       const client = bedrock.createClient(opts);
       this.client = client;
-      this.attachPacketHandlers(client, target);
+      this.attachPacketHandlers(client, { ...target, host: cleanHost });
+      // Attach safety error handler to any underlying UDP socket created by nethernet
+      const maybeConn = client as unknown as {
+        connection?: { nethernet?: { socket?: { on?: (ev: string, fn: (e: Error) => void) => void } } };
+      };
+      maybeConn.connection?.nethernet?.socket?.on?.('error', (sockErr: Error) => {
+        this.logger?.error('Underlying NetherNet socket error', { error: sockErr.message });
+        this.transition('FAILED', {
+          error: toStructuredError(sockErr, 'CONNECTION_FAILED'),
+        });
+      });
     } catch (err) {
       const structured = toStructuredError(err, 'CONNECTION_FAILED');
       this.transition('FAILED', { error: structured });

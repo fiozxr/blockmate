@@ -17,6 +17,20 @@ async function main(): Promise<void> {
     process.exit(0);
   };
 
+  // Keep the backend alive and surface errors in logs instead of silently exiting
+  // if a third-party Bedrock networking library emits an unhandled async error.
+  process.on('unhandledRejection', (reason) => {
+    const msg = reason instanceof Error ? reason.message : String(reason);
+    server.logs.child('network').error('Unhandled promise rejection caught', { error: msg });
+  });
+
+  process.on('uncaughtException', (err) => {
+    server.logs.child('network').error('Uncaught exception caught (keeping server alive)', {
+      name: err.name,
+      message: err.message,
+    });
+  });
+
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
 }

@@ -104,5 +104,25 @@ describe('Backend REST & WebSocket Integration', () => {
       ws.on('error', () => resolve(true));
     });
     expect(rejected).toBe(true);
+    // Reject bogus NetherNet placeholder host/networkId instead of crashing backend
+    const badConnect = await fetch(`${baseUrl}/api/connection/connect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: 'lan', port: 7551, transport: 'nethernet', networkId: 'unknown', offline: true }),
+    });
+    expect(badConnect.status).toBe(400);
+
+    // Rescan returns structured diagnostic report
+    const scanRes = await fetch(`${baseUrl}/api/discovery/scan`, { method: 'POST' }).then(
+      (r) => r.json() as Promise<{ ok: boolean; broadcastAddresses: string[]; scannedAt: number }>,
+    );
+    expect(scanRes.ok).toBe(true);
+    expect(Array.isArray(scanRes.broadcastAddresses)).toBe(true);
+    expect(scanRes.broadcastAddresses).toContain('127.0.0.1');
+    expect(typeof scanRes.scannedAt).toBe('number');
+
+    // Server remains healthy
+    const healthAfter = await fetch(`${baseUrl}/api/health`).then((r) => r.json() as Promise<{ ok: boolean }>);
+    expect(healthAfter.ok).toBe(true);
   });
 });
