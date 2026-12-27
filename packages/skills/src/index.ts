@@ -116,7 +116,23 @@ export class SkillRegistry {
       };
     }
 
-    const parsed = skill.schema.safeParse(rawParams ?? {});
+    // Clean common LLM parameter quirks: drop null/undefined values and coerce numeric strings
+    const sanitized: Record<string, unknown> = {};
+    const props = (skill.jsonSchema?.['properties'] ?? {}) as Record<string, { type?: string }>;
+    for (const [k, v] of Object.entries(rawParams ?? {})) {
+      if (v === null || v === undefined) continue;
+      const expected = props[k]?.type;
+      if ((expected === 'number' || expected === 'integer') && typeof v === 'string' && v.trim() !== '') {
+        const num = Number(v);
+        sanitized[k] = Number.isFinite(num) ? (expected === 'integer' ? Math.round(num) : num) : v;
+      } else if (expected === 'boolean' && typeof v === 'string') {
+        sanitized[k] = v.toLowerCase() === 'true';
+      } else {
+        sanitized[k] = v;
+      }
+    }
+
+    const parsed = skill.schema.safeParse(sanitized);
     if (!parsed.success) {
       return {
         skillId: id,

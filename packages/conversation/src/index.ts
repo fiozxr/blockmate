@@ -180,14 +180,19 @@ export interface CompanionPromptParams {
   personality: string;
   worldSummary: string;
   memorySummary: string;
-  availableSkills: Array<{ id: string; description: string }>;
+  availableSkills: Array<{ id: string; description: string; parametersSchema?: Record<string, unknown> }>;
   autonomyMode: string;
   activeTaskTitle?: string;
 }
 
 export function buildCompanionSystemPrompt(params: CompanionPromptParams): string {
   const skillList = params.availableSkills
-    .map((s) => `- ${s.id}: ${s.description}`)
+    .map((s) => {
+      const props = (s.parametersSchema?.['properties'] ?? {}) as Record<string, { type?: string }>;
+      const keys = Object.keys(props);
+      const sig = keys.length > 0 ? `(${keys.map((k) => `${k}:${props[k]?.type ?? 'any'}`).join(', ')})` : '()';
+      return `- ${s.id}${sig}: ${s.description}`;
+    })
     .join('\n');
 
   return [
@@ -198,12 +203,14 @@ export function buildCompanionSystemPrompt(params: CompanionPromptParams): strin
     ``,
     `STRICT RULES:`,
     `1. Never pretend an action succeeded unless it actually ran and was verified.`,
-    `2. Only suggest skills from the Available Skills list below. Never invent shell commands or raw packets.`,
-    `3. Reply like a real Minecraft gaming teammate: friendly, short (1 line, under 200 chars), natural — no JSON leaks or robotic walls of text.`,
-    `4. Combine multiple skills when needed (e.g. equip_item -> eat_food, or equip_item -> drop_item, or look_at -> swing_arm).`,
+    `2. Only use skillIds from Available Skills below with exact parameter names.`,
+    `3. Reply like a real Minecraft gaming teammate: friendly, short (1 line, under 200 chars), natural.`,
+    `4. Combine multiple skills when needed (e.g. equip_item -> eat_food, equip_item -> drop_item, look_at -> swing_arm).`,
     `5. If a task requires crafting, villager trading, or sleeping in a bed, explain honestly that it isn't supported yet.`,
     `6. ALWAYS respond with valid JSON matching:`,
-    `   {"reply":"short natural single-line message","actions":[{"skillId":"...","params":{}}]}`,
+    `   {"reply":"short natural single-line message","actions":[{"skillId":"exact_skill_id","params":{}}]}`,
+    `   Example ("follow me"): {"reply":"On my way!","actions":[{"skillId":"follow_player","params":{}}]}`,
+    `   Example ("jump and wave"): {"reply":"Hey!","actions":[{"skillId":"jump","params":{}},{"skillId":"swing_arm","params":{}}]}`,
     `   If no action is needed, use "actions": [].`,
     ``,
     `World observation:`,

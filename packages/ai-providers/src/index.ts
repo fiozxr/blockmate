@@ -125,10 +125,11 @@ export class OllamaProviderClient implements AIProviderClient {
       },
     };
 
-    if (request.jsonMode) {
+    if (request.jsonMode && !request.tools?.length) {
       body['format'] = 'json';
     }
-    if (request.tools && request.tools.length > 0 && this.config.capabilities.toolCalling) {
+    const sentTools = Boolean(request.tools && request.tools.length > 0 && this.config.capabilities.toolCalling);
+    if (sentTools && request.tools) {
       body['tools'] = request.tools.map((t) => ({
         type: 'function',
         function: {
@@ -140,12 +141,29 @@ export class OllamaProviderClient implements AIProviderClient {
     }
 
     try {
-      const res = await fetch(`${this.normalizeBaseUrl()}/api/chat`, {
+      let res = await fetch(`${this.normalizeBaseUrl()}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
         signal: controller.signal,
       });
+
+      // Automatic graceful fallback: if this Ollama model rejects native `tools` (HTTP 400),
+      // retry immediately in JSON mode without `tools` so actions still work via JSON!
+      if (res.status === 400 && sentTools) {
+        const errText = await res.text().catch(() => '');
+        if (/tool|support/i.test(errText)) {
+          this.logger?.warn('Ollama model does not support native tools; retrying in JSON mode', { model });
+          delete body['tools'];
+          if (request.jsonMode) body['format'] = 'json';
+          res = await fetch(`${this.normalizeBaseUrl()}/api/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+            signal: controller.signal,
+          });
+        }
+      }
 
       if (!res.ok) {
         const text = await res.text().catch(() => '');
@@ -377,10 +395,12 @@ export class OpenAICompatibleProviderClient implements AIProviderClient {
       stream,
     };
 
-    if (request.jsonMode && this.config.capabilities.structuredOutput) {
+    const sentFormat = Boolean(request.jsonMode && this.config.capabilities.structuredOutput && !request.tools?.length);
+    if (sentFormat) {
       body['response_format'] = { type: 'json_object' };
     }
-    if (request.tools && request.tools.length > 0 && this.config.capabilities.toolCalling) {
+    const sentOaiTools = Boolean(request.tools && request.tools.length > 0 && this.config.capabilities.toolCalling);
+    if (sentOaiTools && request.tools) {
       body['tools'] = request.tools.map((t) => ({
         type: 'function',
         function: {
@@ -392,12 +412,28 @@ export class OpenAICompatibleProviderClient implements AIProviderClient {
     }
 
     try {
-      const res = await fetch(this.normalizeEndpoint('/v1/chat/completions'), {
+      let res = await fetch(this.normalizeEndpoint('/v1/chat/completions'), {
         method: 'POST',
         headers: this.buildHeaders(),
         body: JSON.stringify(body),
         signal: controller.signal,
       });
+
+      // Automatic fallback if an OpenAI-compatible gateway/model rejects `tools` or `response_format`
+      if (res.status === 400 && (sentOaiTools || sentFormat)) {
+        const errText = await res.text().catch(() => '');
+        if (/tool|function|response_format|json_object|unsupported/i.test(errText)) {
+          this.logger?.warn('Provider rejected tools/response_format; retrying with prompt-guided JSON', { model });
+          delete body['tools'];
+          delete body['response_format'];
+          res = await fetch(this.normalizeEndpoint('/v1/chat/completions'), {
+            method: 'POST',
+            headers: this.buildHeaders(),
+            body: JSON.stringify(body),
+            signal: controller.signal,
+          });
+        }
+      }
 
       if (res.status === 401 || res.status === 403) {
         throw new BlockmateError('AI_AUTH_FAILED', `API key rejected (HTTP ${res.status})`, {
@@ -594,7 +630,7 @@ export class AIProviderManager {
       temperature: 0.4,
       topP: 0.9,
       maxOutputTokens: 1024,
-      capabilities: { streaming: true, toolCalling: false, structuredOutput: true },
+      capabilities: { streaming: true, toolCalling: true, structuredOutput: true },
     });
     this.setActiveProvider(created.id);
   }

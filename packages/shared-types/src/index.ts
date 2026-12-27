@@ -297,10 +297,10 @@ export const AIProviderCreateSchema = z.object({
   capabilities: z
     .object({
       streaming: z.boolean().default(true),
-      toolCalling: z.boolean().default(false),
-      structuredOutput: z.boolean().default(false),
+      toolCalling: z.boolean().default(true),
+      structuredOutput: z.boolean().default(true),
     })
-    .default({ streaming: true, toolCalling: false, structuredOutput: false }),
+    .default({ streaming: true, toolCalling: true, structuredOutput: true }),
 });
 
 export type AIProviderCreateInput = z.infer<typeof AIProviderCreateSchema>;

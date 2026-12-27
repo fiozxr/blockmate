@@ -225,4 +225,84 @@ describe('AI Providers & Companion Agent', () => {
     expect(stopReply.metadata?.intent).toBe('stop');
     agent.shutdown();
   });
+
+  it('executes native tool_calls, resolves skill aliases, and auto-retries when tools are rejected', async () => {
+    let seenToolsCount = 0;
+    let calls = 0;
+    const toolServer = await listenJsonServer((url, _headers, body) => {
+      if (url === '/api/tags') return { status: 200, json: { models: [{ name: 'qwen2.5:7b' }] } };
+      calls++;
+      const parsed = JSON.parse(body || '{}') as { tools?: unknown[] };
+      if (calls === 1) {
+        seenToolsCount = Array.isArray(parsed.tools) ? parsed.tools.length : 0;
+        // Simulate model emitting native tool_call with an alias name
+        return {
+          status: 200,
+          json: {
+            message: {
+              content: 'Saving this spot as camp!',
+              tool_calls: [{ function: { name: 'remember', arguments: { label: 'camp', note: null } } }],
+            },
+          },
+        };
+      }
+      if (calls === 2) {
+        // Simulate model rejecting native `tools` (HTTP 400) -> should auto-retry in JSON mode!
+        return { status: 400, json: { error: 'model does not support tools' } };
+      }
+      return {
+        status: 200,
+        json: {
+          message: {
+            content: JSON.stringify({
+              reply: 'Saved base!',
+              actions: [{ skill: 'save_location', args: { label: 'base' } }],
+            }),
+          },
+        },
+      };
+    });
+    servers.push(toolServer.server);
+
+    const vault = new SecretVault(dir, db);
+    const configManager = new ConfigManager(db);
+    const providers = new AIProviderManager(db, vault);
+    const memory = new MemoryStore(db);
+    const agent = new CompanionAgent(
+      db,
+      configManager,
+      createFakeAdapter(),
+      new PerceptionStore(),
+      memory,
+      createDefaultSkillRegistry(),
+      new ConversationStore(db),
+      providers,
+    );
+
+    const cfg = providers.createProvider({
+      name: 'Tool Test Ollama',
+      type: 'ollama',
+      baseUrl: toolServer.url,
+      model: 'qwen2.5:7b',
+      timeoutMs: 5000,
+      temperature: 0.2,
+      topP: 0.9,
+      maxOutputTokens: 256,
+      capabilities: { streaming: false, toolCalling: true, structuredOutput: true },
+    });
+    providers.setActiveProvider(cfg.id);
+
+    // 1. Native tool_call + alias ("remember" -> "remember_location") + null param strip
+    await agent.handleUserMessage('remember this spot as camp', 'dashboard');
+    await new Promise((r) => setTimeout(r, 120));
+    expect(seenToolsCount).toBeGreaterThan(10);
+    expect(memory.findLocation('camp')).not.toBeNull();
+
+    // 2. HTTP 400 "does not support tools" -> auto-retry in JSON mode + alias "save_location"
+    await agent.handleUserMessage('save this as base', 'dashboard');
+    await new Promise((r) => setTimeout(r, 120));
+    expect(memory.findLocation('base')).not.toBeNull();
+
+    agent.shutdown();
+  });
 });

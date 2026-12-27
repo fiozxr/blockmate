@@ -40,6 +40,68 @@ const PlannedActionResponseSchema = z.object({
     .default([]),
 });
 
+const SKILL_ALIASES: Record<string, string> = {
+  follow: 'follow_player',
+  come: 'follow_player',
+  come_here: 'follow_player',
+  move: 'move_forward',
+  walk: 'move_forward',
+  walk_forward: 'move_forward',
+  back: 'move_backward',
+  step_back: 'move_backward',
+  stop: 'stop_moving',
+  halt: 'stop_moving',
+  sneak: 'crouch',
+  look: 'look_at',
+  face: 'look_at',
+  turn: 'look_at',
+  goto: 'navigate_to',
+  go_to: 'navigate_to',
+  walk_to: 'navigate_to',
+  navigate: 'navigate_to',
+  explore: 'wander_explore',
+  scout: 'wander_explore',
+  home: 'return_home',
+  go_home: 'return_home',
+  mine: 'mine_block',
+  dig: 'mine_block',
+  break: 'mine_block',
+  break_block: 'mine_block',
+  chop: 'chop_tree',
+  gather: 'gather_block',
+  collect: 'collect_items',
+  pickup: 'collect_items',
+  place: 'place_block',
+  wall: 'build_wall',
+  floor: 'build_floor',
+  shelter: 'build_shelter',
+  house: 'build_shelter',
+  attack: 'attack_entity',
+  hit: 'attack_entity',
+  fight: 'attack_entity',
+  defend: 'defend_player',
+  protect: 'defend_player',
+  run: 'escape_danger',
+  flee: 'escape_danger',
+  retreat: 'escape_danger',
+  eat: 'eat_food',
+  food: 'eat_food',
+  equip: 'equip_item',
+  hold: 'equip_item',
+  drop: 'drop_item',
+  give: 'drop_item',
+  wave: 'swing_arm',
+  swing: 'swing_arm',
+  remember: 'remember_location',
+  save_location: 'remember_location',
+  inventory: 'inspect_inventory',
+  health: 'inspect_health',
+  surroundings: 'inspect_surroundings',
+  inspect: 'inspect_surroundings',
+  use: 'interact_with_block',
+  interact: 'interact_with_block',
+};
+
 export interface AgentEvents {
   onStatus?: (status: CompanionStatus) => void;
   onActivity?: (activity: CompanionActivity) => void;
@@ -315,7 +377,17 @@ export class CompanionAgent {
     // (Ollama or OpenAI-compatible) so replies come from the actual model.
     const availableSkills = this.skills
       .list(true)
-      .map((s) => ({ id: s.id, description: s.description }));
+      .map((s) => ({
+        id: s.id,
+        description: s.description,
+        parametersSchema: s.parametersSchema,
+      }));
+
+    const llmTools = availableSkills.map((s) => ({
+      name: s.id,
+      description: s.description,
+      parameters: s.parametersSchema,
+    }));
 
     const speakerContext = speakerName
       ? `\nCurrent speaker in ${source}: ${speakerName}`
@@ -341,6 +413,7 @@ export class CompanionAgent {
         {
           messages,
           jsonMode: true,
+          tools: llmTools,
           timeoutMs: cfg.ai.requestTimeout,
         },
         cfg.ai.routing,
@@ -397,22 +470,37 @@ export class CompanionAgent {
       }
 
       // Also honor native function/tool calls if the provider returned them
-      if (plannedActions.length === 0 && response.toolCalls.length > 0) {
-        plannedActions = response.toolCalls.map((tc) => ({
+      if (response.toolCalls.length > 0) {
+        const nativeActions = response.toolCalls.map((tc) => ({
           skillId: tc.name,
           params: tc.arguments ?? {},
         }));
+        plannedActions = plannedActions.length > 0 ? plannedActions : nativeActions;
       }
 
-      const validActions = plannedActions.filter((a) => {
-        const s = this.skills.get(a.skillId);
-        return s !== null && s.supportStatus !== 'unsupported';
-      });
+      // Resolve common LLM aliases and log any dropped/unknown skill names loudly
+      const validActions: Array<{ skillId: string; params: Record<string, unknown> }> = [];
+      const droppedActions: string[] = [];
+      for (const a of plannedActions) {
+        const rawKey = a.skillId.trim().toLowerCase();
+        const canonicalId = this.skills.get(a.skillId) ? a.skillId : (SKILL_ALIASES[rawKey] ?? a.skillId);
+        const s = this.skills.get(canonicalId);
+        if (s && s.supportStatus !== 'unsupported') {
+          validActions.push({ skillId: canonicalId, params: a.params });
+        } else {
+          droppedActions.push(a.skillId);
+        }
+      }
+
+      if (droppedActions.length > 0) {
+        this.logger?.warn('Dropped unknown or unsupported LLM tool calls', { droppedActions });
+      }
 
       this.logger?.info('AI brain reply generated', {
         providerId: response.providerId,
         model: response.model,
         latencyMs: response.latencyMs,
+        nativeToolCalls: response.toolCalls.length,
         actionCount: validActions.length,
         actions: validActions.map((a) => a.skillId),
       });
